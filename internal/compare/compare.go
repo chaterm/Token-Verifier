@@ -100,26 +100,9 @@ func RunWith(a, b *rawdata.File, flagThresholds map[string]float64, cfg *config.
 	// 2. 计划探针（排序保证确定性），查注册表分出已实现 / 未实现
 	probeIDs := rec.ProbeIDs
 
-	pValueProbes := map[string]bool{}
-	// probeBuckets：已实现探针 → 按档位判定时需要阈值的 context_buckets。
-	// cell_key 不含 context_bucket 维度（旧 rawData / 自定义计划）时为空，
-	// 走单阈值退化路径。子集模式下这里是两侧声明档位的交集。
-	probeBuckets := map[string][]int{}
-	for _, id := range probeIDs {
-		if p, ok := probe.Get(id); ok {
-			if p.Meta().StatKind == probe.StatPValue {
-				pValueProbes[id] = true
-			}
-			probeBuckets[id] = nil
-			if BucketedCellKey(rec.Probes[id].CellKey) {
-				probeBuckets[id] = rec.Probes[id].ContextBuckets
-			}
-		}
-	}
-
 	// 3. 阈值闸门：每个待比较（已实现）探针的每个档位必须有用户阈值，
-	// 档位专用 > 探针级兜底；同级内 flag > config
-	thresholds, err := config.ResolveThresholds(probeBuckets, flagThresholds, cfg, pValueProbes)
+	// 档位专用 > 探针级兜底；同级内 flag > config。子集模式下被剔除的单侧档位宽容忽略。
+	thresholds, probeBuckets, err := resolveReconciledThresholds(rec, flagThresholds, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -198,6 +181,90 @@ func RunWith(a, b *rawdata.File, flagThresholds map[string]float64, cfg *config.
 		res.Coverage = float64(res.Compared) / float64(res.Planned)
 	}
 	return res, nil
+}
+
+// ResolveReconciledThresholds 按调和结果解析生效阈值（供 compare 与 run 预检同源调用）。
+func ResolveReconciledThresholds(rec *Reconciled, flagThresholds map[string]float64, cfg *config.File) (map[string]config.ProbeThresholds, error) {
+	thresholds, _, err := resolveReconciledThresholds(rec, flagThresholds, cfg)
+	return thresholds, err
+}
+
+func resolveReconciledThresholds(rec *Reconciled, flagThresholds map[string]float64, cfg *config.File) (map[string]config.ProbeThresholds, map[string][]int, error) {
+	pValueProbes := map[string]bool{}
+	probeBuckets := map[string][]int{}
+	for _, id := range rec.ProbeIDs {
+		if p, ok := probe.Get(id); ok {
+			if p.Meta().StatKind == probe.StatPValue {
+				pValueProbes[id] = true
+			}
+			probeBuckets[id] = nil
+			if BucketedCellKey(rec.Probes[id].CellKey) {
+				probeBuckets[id] = rec.Probes[id].ContextBuckets
+			}
+		}
+	}
+
+	effFlags := flagThresholds
+	effCfg := cfg
+	if !rec.Identical {
+		excluded := map[string]map[int]bool{}
+		for _, ex := range rec.Excluded {
+			if ex.Kind == "bucket" && ex.Bucket != nil {
+				if excluded[ex.ProbeID] == nil {
+					excluded[ex.ProbeID] = map[int]bool{}
+				}
+				excluded[ex.ProbeID][*ex.Bucket] = true
+			}
+		}
+		if len(excluded) > 0 {
+			var err error
+			effFlags, err = stripExcludedBucketThresholds(flagThresholds, excluded, pValueProbes)
+			if err != nil {
+				return nil, nil, err
+			}
+			if cfg != nil && len(cfg.Thresholds) > 0 {
+				filteredCfgThresh, cerr := stripExcludedBucketThresholds(cfg.Thresholds, excluded, pValueProbes)
+				if cerr != nil {
+					return nil, nil, cerr
+				}
+				cfgCopy := *cfg
+				cfgCopy.Thresholds = filteredCfgThresh
+				effCfg = &cfgCopy
+			}
+		}
+	}
+
+	thresholds, err := config.ResolveThresholds(probeBuckets, effFlags, effCfg, pValueProbes)
+	if err != nil {
+		return nil, nil, err
+	}
+	return thresholds, probeBuckets, nil
+}
+
+func stripExcludedBucketThresholds(in map[string]float64, excluded map[string]map[int]bool, pValueProbes map[string]bool) (map[string]float64, error) {
+	if len(in) == 0 {
+		return in, nil
+	}
+	out := make(map[string]float64, len(in))
+	for k, v := range in {
+		probeID, suffix, has := strings.Cut(k, ".")
+		if has && excluded[probeID] != nil {
+			if b, err := strconv.Atoi(suffix); err == nil && excluded[probeID][b] {
+				if math.IsNaN(v) || math.IsInf(v, 0) {
+					return nil, fmt.Errorf("阈值非法: %s = %v，必须是有限正数", k, v)
+				}
+				if v <= 0 {
+					return nil, fmt.Errorf("阈值非法: %s = %v，必须为正数", k, v)
+				}
+				if pValueProbes[probeID] && v >= 1 {
+					return nil, fmt.Errorf("阈值非法: %s = %v，alpha 须在 (0,1) 内", k, v)
+				}
+				continue
+			}
+		}
+		out[k] = v
+	}
+	return out, nil
 }
 
 // resolveMinN 解析探针生效的单侧样本下限。min_n 是判据参数而非采集参数

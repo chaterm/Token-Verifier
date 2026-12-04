@@ -455,6 +455,49 @@ func TestRunWithSubsetThresholdOnlyForIntersection(t *testing.T) {
 	}
 }
 
+func TestRunWithSubsetIgnoresExcludedBucketThresholds(t *testing.T) {
+	// A: [0, 8000]，B: [0]。直接使用全量基线配置（同时含 onetoken.0 与被子集剔除的 onetoken.8000）
+	// 应当平滑生效，不应把被子集排除的合法档位误判为笔误；但两侧均未声明的 8001 仍须拒绝。
+	recsA := mkOnetokenRecords("q1", 0, "7")
+	recsB := mkOnetokenRecords("q1", 0, "7")
+	a := probePlan{repeats: 10, buckets: []int{0, 8000}, minN: 10}.file(t, "sha256:aa", recsA)
+	b := probePlan{repeats: 10, buckets: []int{0}, minN: 10}.file(t, "sha256:bb", recsB)
+
+	res, err := RunWith(a, b, map[string]float64{
+		"onetoken":      0.15,
+		"onetoken.0":    0.12,
+		"onetoken.8000": 0.10,
+	}, nil, Options{AllowSubset: true})
+	if err != nil {
+		t.Fatalf("被子集排除的 8000 档位阈值不应触发报错: %v", err)
+	}
+	if res.Verdicts[0].Verdict != "pass" || res.Verdicts[0].Threshold != 0.12 {
+		t.Fatalf("verdict = %+v, want pass with threshold 0.12", res.Verdicts[0])
+	}
+
+	cfg := &config.File{Thresholds: map[string]float64{
+		"onetoken":      0.15,
+		"onetoken.0":    0.11,
+		"onetoken.8000": 0.10,
+	}}
+	res, err = RunWith(a, b, nil, cfg, Options{AllowSubset: true})
+	if err != nil {
+		t.Fatalf("config 中被子集排除的 8000 档位阈值不应触发报错: %v", err)
+	}
+	if res.Verdicts[0].Threshold != 0.11 {
+		t.Fatalf("threshold = %v, want 0.11", res.Verdicts[0].Threshold)
+	}
+
+	// 两侧均未声明的 8001 仍属笔误，必须继续报错
+	if _, err := RunWith(a, b, map[string]float64{"onetoken": 0.15, "onetoken.8001": 0.10}, nil, Options{AllowSubset: true}); err == nil {
+		t.Fatal("两侧均未声明的 8001 档位笔误仍应报错")
+	}
+	// 被排除档位若填了非法负数也不得静默放行
+	if _, err := RunWith(a, b, map[string]float64{"onetoken": 0.15, "onetoken.8000": -0.1}, nil, Options{AllowSubset: true}); err == nil {
+		t.Fatal("被排除档位的非法负阈值仍应报错")
+	}
+}
+
 func TestRunWithSubsetMinNFromLocalConfig(t *testing.T) {
 	// 计划烘焙 min_n=10，每侧只有 5 个样本 → 默认 inconclusive；
 	// 本地 config 覆盖 min_n=5 → pass。min_n 是判据参数，不参与闸门。

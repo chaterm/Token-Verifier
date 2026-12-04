@@ -18,7 +18,6 @@ import (
 	"github.com/chaterm/token-verifier/internal/config"
 	"github.com/chaterm/token-verifier/internal/logging"
 	"github.com/chaterm/token-verifier/internal/plan"
-	"github.com/chaterm/token-verifier/internal/probe"
 	"github.com/chaterm/token-verifier/internal/rawdata"
 	"github.com/chaterm/token-verifier/internal/report"
 	"github.com/chaterm/token-verifier/internal/suite"
@@ -378,24 +377,7 @@ func preflightReconcile(baseline *rawdata.File, cp *plan.CollectionPlan, digest 
 // 与 compare.RunWith 内的解析完全同源（含档位级阈值；子集模式下按交集档位），
 // 只是提前到花钱之前。
 func precheckThresholds(rec *compare.Reconciled, thresholds map[string]float64, cfg *config.File) int {
-	pValueProbes := map[string]bool{}
-	probeBuckets := map[string][]int{}
-	for _, id := range rec.ProbeIDs {
-		pp := rec.Probes[id]
-		if p, ok := probe.Get(id); ok {
-			if p.Meta().StatKind == probe.StatPValue {
-				pValueProbes[id] = true
-			}
-			// 与 compare.RunWith 同构：cell_key 不含 context_bucket 维度时
-			// 只要求探针级阈值（退化路径）
-			probeBuckets[id] = nil
-			if compare.BucketedCellKey(pp.CellKey) {
-				probeBuckets[id] = pp.ContextBuckets
-			}
-		}
-	}
-	_, err := config.ResolveThresholds(probeBuckets, thresholds, cfg, pValueProbes)
-	if err != nil {
+	if _, err := compare.ResolveReconciledThresholds(rec, thresholds, cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR  %v\n", err)
 		return exitUsage
 	}
