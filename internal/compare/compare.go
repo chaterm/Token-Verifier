@@ -153,7 +153,9 @@ func RunWith(a, b *rawdata.File, flagThresholds map[string]float64, cfg *config.
 		minN := resolveMinN(cfg, id, rec.Probes[id], rec.BProbes[id], p)
 		var v probe.Verdict
 		if len(probeBuckets[id]) > 1 {
-			v = compareBucketed(p, pairs, thresholds[id], minN)
+			v = compareBucketed(p, pairs, thresholds[id], minN, probeBuckets[id], func(bkt int) int {
+				return countExpectedCells(a, b, id, rec.Probes[id], []int{bkt})
+			})
 		} else {
 			// 单档位（或 cell_key 不含档位维度）：不分区，探针级阈值。
 			// 档位取计划里的唯一 bucket，保证档位专用阈值（如 onetoken.8000）生效
@@ -164,6 +166,8 @@ func RunWith(a, b *rawdata.File, flagThresholds map[string]float64, cfg *config.
 			th, _ := thresholds[id].For(bucket)
 			v = p.Compare(pairs, th.Value, minN)
 			v.ThresholdSource = th.Source
+			expected := countExpectedCells(a, b, id, rec.Probes[id], probeBuckets[id])
+			v = applyCoverageGate(p, v, minN, expected)
 		}
 		if v.Verdict == "inconclusive" {
 			if len(pairs) == 0 {
@@ -385,6 +389,178 @@ func countCellObs(groups map[string]*cellGroup) int {
 	return n
 }
 
+type cellAttemptState struct {
+	hasSuccess      bool
+	hasTransportErr bool
+}
+
+func cellKeyHasDim(cellKey []string, dim string) bool {
+	for _, k := range cellKey {
+		if k == dim {
+			return true
+		}
+	}
+	return false
+}
+
+func isPlanStaticCellKey(cellKey []string) bool {
+	for _, k := range cellKey {
+		if k != "question_id" && k != "context_bucket" {
+			return false
+		}
+	}
+	return true
+}
+
+// countExpectedCells 计算调和后某探针（及可选档位子集）应有的有效可比 cell 数，
+// 防止大量 HTTP/传输失败时 pairCells 先丢弃失败题、导致探针仅凭极少数存活题伪造 pass/fail：
+//   - 若 cell_key 含 protocol 且两侧均有记录，只取两侧实际尝试过的共有协议交集，
+//     避免单协议候选对比双协议官方基线时把候选未配置的协议算入分母；
+//   - 剔除两侧均无成功样本且仅出现 error_kind=parse 的 cell（模型固有不触发项，如双侧共同不发 tool_call）。
+func countExpectedCells(a, b *rawdata.File, probeID string, pp rawdata.ProbePlan, allowedBuckets []int) int {
+	cellKey := pp.CellKey
+	if len(cellKey) == 0 {
+		cellKey = []string{"question_id", "context_bucket"}
+	}
+	bucketed := BucketedCellKey(cellKey)
+	var bucketAllow map[int]bool
+	if bucketed && len(allowedBuckets) > 0 {
+		bucketAllow = make(map[int]bool, len(allowedBuckets))
+		for _, bkt := range allowedBuckets {
+			bucketAllow[bkt] = true
+		}
+	}
+	inBucketScope := func(bkt int) bool {
+		return bucketAllow == nil || bucketAllow[bkt]
+	}
+
+	var protoAllow map[string]bool
+	if cellKeyHasDim(cellKey, "protocol") {
+		protosA := map[string]bool{}
+		protosB := map[string]bool{}
+		for i := range a.Records {
+			r := &a.Records[i]
+			if r.ProbeID == probeID && r.Protocol != "" && inBucketScope(r.ContextBucket) {
+				protosA[r.Protocol] = true
+			}
+		}
+		for i := range b.Records {
+			r := &b.Records[i]
+			if r.ProbeID == probeID && r.Protocol != "" && inBucketScope(r.ContextBucket) {
+				protosB[r.Protocol] = true
+			}
+		}
+		if len(protosA) > 0 && len(protosB) > 0 {
+			protoAllow = map[string]bool{}
+			for pr := range protosA {
+				if protosB[pr] {
+					protoAllow[pr] = true
+				}
+			}
+			if len(protoAllow) == 0 {
+				return 0
+			}
+		}
+	}
+
+	states := map[string]*cellAttemptState{}
+	scan := func(records []rawdata.Record) {
+		for i := range records {
+			r := &records[i]
+			if r.ProbeID != probeID || !inBucketScope(r.ContextBucket) {
+				continue
+			}
+			if protoAllow != nil && !protoAllow[r.Protocol] {
+				continue
+			}
+			_, joined, ok := buildCellKey(r, cellKey)
+			if !ok {
+				continue
+			}
+			st := states[joined]
+			if st == nil {
+				st = &cellAttemptState{}
+				states[joined] = st
+			}
+			if r.Status == "success" {
+				st.hasSuccess = true
+			} else if r.ErrorKind == nil || *r.ErrorKind != "parse" {
+				st.hasTransportErr = true
+			}
+		}
+	}
+	scan(a.Records)
+	scan(b.Records)
+
+	if len(pp.QuestionIDs) > 0 && isPlanStaticCellKey(cellKey) {
+		buckets := allowedBuckets
+		if len(buckets) == 0 {
+			buckets = pp.ContextBuckets
+		}
+		if len(buckets) == 0 {
+			buckets = []int{0}
+		}
+		for _, qid := range pp.QuestionIDs {
+			for _, bkt := range buckets {
+				if !inBucketScope(bkt) {
+					continue
+				}
+				rec := rawdata.Record{QuestionID: qid, ContextBucket: bkt}
+				_, joined, ok := buildCellKey(&rec, cellKey)
+				if !ok {
+					continue
+				}
+				if _, seen := states[joined]; !seen {
+					states[joined] = &cellAttemptState{hasTransportErr: true}
+				}
+			}
+		}
+	}
+
+	expected := 0
+	for _, st := range states {
+		if st.hasSuccess || st.hasTransportErr {
+			expected++
+		}
+	}
+	return expected
+}
+
+func applyCoverageGate(p probe.Probe, v probe.Verdict, minN, expected int) probe.Verdict {
+	if (v.Verdict != "pass" && v.Verdict != "fail") || expected < 2 {
+		return v
+	}
+	effMinN := minN
+	if effMinN < 1 {
+		effMinN = p.Meta().MinN
+	}
+	if p.Meta().ID == "tokenizer" || effMinN < 1 {
+		effMinN = 1
+	}
+	qualifying := 0
+	for _, c := range v.Cells {
+		if c.Insufficient || c.NA < effMinN || c.NB < effMinN {
+			continue
+		}
+		if p.Meta().ID == "needle" && c.Extra == nil {
+			continue
+		}
+		qualifying++
+	}
+
+	num, den, pct := 2, 3, 67
+	if p.Meta().ID == "numrandom" {
+		num, den, pct = 4, 5, 80
+	}
+	if qualifying*den < expected*num {
+		v.Verdict = "inconclusive"
+		v.Statistic = nil
+		v.Ratio = nil
+		v.Note = fmt.Sprintf("有效配对 cell 覆盖率不足（%d/%d < %d%%，大量请求失败或样本不足）", qualifying, expected, pct)
+	}
+	return v
+}
+
 // BucketedCellKey 判断计划的 cell_key 是否含 context_bucket 维度。
 // 含档位维度的计划按档位分区判定（要求档位级阈值齐全）；
 // 不含的（旧 rawData / 自定义计划）走单阈值退化路径。
@@ -408,17 +584,29 @@ func BucketedCellKey(cellKey []string) bool {
 //   - inconclusive 档位排除、不污染整体，进 rollup 的 Warning 点名；
 //     全部档位 inconclusive 才整体 inconclusive；
 //   - Cells 拼接各档位，Key 自带 context_bucket，明细零丢失。
-func compareBucketed(p probe.Probe, pairs []probe.CellPair, pt config.ProbeThresholds, minN int) probe.Verdict {
+func compareBucketed(
+	p probe.Probe,
+	pairs []probe.CellPair,
+	pt config.ProbeThresholds,
+	minN int,
+	plannedBuckets []int,
+	expectedInBucket func(bucket int) int,
+) probe.Verdict {
 	byBucket := map[int][]probe.CellPair{}
+	bucketSet := map[int]bool{}
+	for _, b := range plannedBuckets {
+		bucketSet[b] = true
+	}
 	for _, pr := range pairs {
 		b, err := strconv.Atoi(pr.Key["context_bucket"])
 		if err != nil {
 			b = -1 // 理论不可达（cell_key 含 context_bucket 即数字）；归入未知分区
 		}
 		byBucket[b] = append(byBucket[b], pr)
+		bucketSet[b] = true
 	}
-	buckets := make([]int, 0, len(byBucket))
-	for b := range byBucket {
+	buckets := make([]int, 0, len(bucketSet))
+	for b := range bucketSet {
 		buckets = append(buckets, b)
 	}
 	sort.Ints(buckets)
@@ -437,6 +625,9 @@ func compareBucketed(p probe.Probe, pairs []probe.CellPair, pt config.ProbeThres
 			continue
 		}
 		sub := p.Compare(byBucket[b], th.Value, minN)
+		if expectedInBucket != nil {
+			sub = applyCoverageGate(p, sub, minN, expectedInBucket(b))
+		}
 		bv := probe.BucketVerdict{
 			ContextBucket:   b,
 			Verdict:         sub.Verdict,
