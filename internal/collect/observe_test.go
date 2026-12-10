@@ -141,9 +141,43 @@ func TestObserveThinkEffort(t *testing.T) {
 	if m["unit"] != "tokens" {
 		t.Errorf("unit = %v, want tokens", m["unit"])
 	}
-	// 缺失/为零 → 观测错误（区分「没上报」与「零思考」）
+	// 整包无 usage（如流式丢失末帧 usage）→ 观测错误
 	if _, err := ObserveThinkEffort(adapter.Response{}, "tokens"); err == nil {
-		t.Error("usage.reasoning 缺失应报错")
+		t.Error("usage 整体缺失应报错")
+	}
+	// 显式上报 reasoning_tokens=0（如 low 档不思考或网页逆向阉割思考）→ 有效观测 0
+	obsZeroExplicit, err := ObserveThinkEffort(adapter.Response{
+		Content: "回答",
+		Usage:   adapter.Usage{Prompt: 13, Completion: 92, Reasoning: 0, HasReasoning: true},
+	}, "tokens")
+	if err != nil {
+		t.Fatalf("显式上报 reasoning_tokens=0 应记为有效观测: %v", err)
+	}
+	var mz1 map[string]any
+	_ = json.Unmarshal(obsZeroExplicit, &mz1)
+	if mz1["reasoning_value"] != float64(0) || mz1["unit"] != "tokens" {
+		t.Errorf("explicit zero obs = %v, want {reasoning_value:0, unit:tokens}", mz1)
+	}
+	// 未上报 reasoning_tokens 详情字段，但有合法 usage 且无任何 reasoning_content → 确系零思考，记为 0
+	obsZeroPlain, err := ObserveThinkEffort(adapter.Response{
+		Content: "回答",
+		Usage:   adapter.Usage{Prompt: 13, Completion: 40},
+	}, "tokens")
+	if err != nil {
+		t.Fatalf("无思考文本且有合法 usage 的 0 思考应记为有效观测: %v", err)
+	}
+	var mz2 map[string]any
+	_ = json.Unmarshal(obsZeroPlain, &mz2)
+	if mz2["reasoning_value"] != float64(0) {
+		t.Errorf("plain zero obs = %v, want reasoning_value=0", mz2)
+	}
+	// 防误杀保护：未上报 reasoning_tokens 详情字段，但交付了非空 reasoning_content 思考文本（兼容网关未拆分 token）→ 仍记错误
+	if _, err := ObserveThinkEffort(adapter.Response{
+		Content:          "回答",
+		ReasoningContent: "先逐步推导前提与结论……",
+		Usage:            adapter.Usage{Prompt: 20, Completion: 150, HasReasoning: false},
+	}, "tokens"); err == nil {
+		t.Error("交付了 reasoning_content 但未上报独立 reasoning_tokens 时应报错防误判为零思考")
 	}
 	// chars 单位：数思考文本 rune 数；空思考 = 0 是有效观测（降级信号）
 	obs2, err := ObserveThinkEffort(adapter.Response{ReasoningContent: "思考了五个字"}, "chars")
@@ -238,9 +272,22 @@ func TestObserveToolCall(t *testing.T) {
 			t.Errorf("%s: got %+v", c.name, m)
 		}
 	}
-	// 无工具调用 → 观测错误
-	if _, err := ObserveToolCall(adapter.Response{Content: "北京今天 25 度"}, tools); err == nil {
-		t.Error("无工具调用应报错")
+	// 无工具调用（HTTP 200 模型直接回文本）→ 有效行为观测 __none__，不得记为 parse 错误（否则全不调用会退化成 inconclusive 漏判）
+	obsNone, err := ObserveToolCall(adapter.Response{Content: "北京今天 25 度"}, tools)
+	if err != nil {
+		t.Fatalf("无工具调用应记为有效观测而非报错: %v", err)
+	}
+	var mNone struct {
+		Tool      string `json:"tool"`
+		ArgsValid bool   `json:"args_valid"`
+		Parallel  bool   `json:"parallel"`
+		NumCalls  int    `json:"num_calls"`
+	}
+	if err := json.Unmarshal(obsNone, &mNone); err != nil {
+		t.Fatal(err)
+	}
+	if mNone.Tool != "__none__" || mNone.ArgsValid || mNone.Parallel || mNone.NumCalls != 0 {
+		t.Errorf("无工具调用观测 = %+v, want {Tool:__none__ ArgsValid:false Parallel:false NumCalls:0}", mNone)
 	}
 }
 

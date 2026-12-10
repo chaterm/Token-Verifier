@@ -277,6 +277,55 @@ func TestToolcallInsufficient(t *testing.T) {
 	}
 }
 
+func TestToolcallNoCallSentinelOrthogonalToArgsValid(t *testing.T) {
+	p, _ := Get("toolcall")
+
+	// 场景 1：基线 A 全部调 get_weather，候选 B 完全不调用（__none__）→ JSD=1.0 直接判 fail，且 B 侧实际调用合法/非法计数均为 0
+	cellsAllDropped := []CellPair{
+		tcCell(map[string]string{"question_id": "q1", "context_bucket": "0"},
+			[]toolcallObs{tcObs("get_weather", true, 1)},
+			[]toolcallObs{tcObs("__none__", false, 0)}),
+	}
+	vDrop := p.Compare(cellsAllDropped, 0.05, 1)
+	if vDrop.Verdict != "fail" {
+		t.Fatalf("all-dropped verdict = %s (note=%s), want fail", vDrop.Verdict, vDrop.Note)
+	}
+	if vDrop.Statistic == nil || *vDrop.Statistic != 1.0 {
+		t.Errorf("statistic = %v, want 1.0", vDrop.Statistic)
+	}
+	if vDrop.Cells[0].Extra["b_args_valid"] != 0 || vDrop.Cells[0].Extra["b_args_invalid"] != 0 {
+		t.Errorf("no-call 样本不应计入 args_valid/invalid 池: %+v", vDrop.Cells[0].Extra)
+	}
+
+	// 场景 2：部分不调用时，仅工具选择 JSD 反映差异，不得把 __none__ 误计入 args_invalid 污染参数语法卡方
+	var a10, b10 []toolcallObs
+	for i := 0; i < 10; i++ {
+		a10 = append(a10, tcObs("get_weather", true, 1))
+		if i < 9 {
+			b10 = append(b10, tcObs("get_weather", true, 1))
+		} else {
+			b10 = append(b10, tcObs("__none__", false, 0))
+		}
+	}
+	vPart := p.Compare([]CellPair{tcCell(map[string]string{"question_id": "q1", "context_bucket": "0"}, a10, b10)}, 0.20, 5)
+	if vPart.Cells[0].Extra["b_args_valid"] != 9 || vPart.Cells[0].Extra["b_args_invalid"] != 0 {
+		t.Fatalf("partial no-call extra = %+v, want b_args_valid=9 b_args_invalid=0", vPart.Cells[0].Extra)
+	}
+	if vPart.Verdict != "pass" {
+		t.Errorf("1/10 no-call under jsd threshold 0.20 should pass without false args_valid penalty, got %s (%s)", vPart.Verdict, vPart.Note)
+	}
+
+	// 场景 3：两侧同题均不调用工具（如模型固有行为）→ JSD=0，应判 pass
+	vMutual := p.Compare([]CellPair{
+		tcCell(map[string]string{"question_id": "q1", "context_bucket": "0"},
+			[]toolcallObs{tcObs("__none__", false, 0)},
+			[]toolcallObs{tcObs("__none__", false, 0)}),
+	}, 0.05, 1)
+	if vMutual.Verdict != "pass" || vMutual.Statistic == nil || *vMutual.Statistic != 0 {
+		t.Errorf("mutual no-call = %+v, want pass with JSD=0", vMutual)
+	}
+}
+
 func TestNewProbesMeta(t *testing.T) {
 	// 注册表齐五探针；元信息与规格一致
 	for id, wantSchema := range map[string]string{

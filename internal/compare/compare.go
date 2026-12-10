@@ -482,7 +482,7 @@ func countExpectedCells(a, b *rawdata.File, probeID string, pp rawdata.ProbePlan
 				st = &cellAttemptState{}
 				states[joined] = st
 			}
-			if r.Status == "success" {
+			if r.Status == "success" || isLegacyNoToolcallRecord(r) {
 				st.hasSuccess = true
 			} else if r.ErrorKind == nil || *r.ErrorKind != "parse" {
 				st.hasTransportErr = true
@@ -799,12 +799,53 @@ type cellGroup struct {
 	items []cellItem
 }
 
+var legacyNoToolcallObs = probe.Observation(`{"tool":"` + probe.NoToolCallSentinel + `","args_valid":false,"parallel":false,"num_calls":0}`)
+
+// isLegacyNoToolcallRecord 识别旧版采集期将「HTTP 200 正常返回但未发起 tool call」
+// 落盘为 error_kind=parse 的存量记录，供比较侧向后兼容还原为 __none__ 行为观测。
+func isLegacyNoToolcallRecord(r *rawdata.Record) bool {
+	return r.ProbeID == "toolcall" &&
+		r.Status == "error" &&
+		r.ErrorKind != nil && *r.ErrorKind == "parse" &&
+		r.ErrorDetail != nil && strings.Contains(*r.ErrorDetail, "响应没有工具调用")
+}
+
 // groupByCell 把某探针的 record 按 cell_key 分组；其他探针与键值提取失败的 record 跳过。
 func groupByCell(records []rawdata.Record, probeID string, cellKey []string) map[string]*cellGroup {
 	groups := map[string]*cellGroup{}
+	var successTasks map[rawdata.ResumeKey]bool
+	var seenLegacyTasks map[rawdata.ResumeKey]bool
+	if probeID == "toolcall" {
+		for i := range records {
+			r := &records[i]
+			if r.ProbeID == "toolcall" && r.Status == "success" {
+				if successTasks == nil {
+					successTasks = map[rawdata.ResumeKey]bool{}
+				}
+				successTasks[rawdata.ResumeKeyOf(*r)] = true
+			}
+		}
+	}
 	for i := range records {
 		r := &records[i]
-		if r.ProbeID != probeID || r.Status != "success" {
+		if r.ProbeID != probeID {
+			continue
+		}
+		var obs probe.Observation
+		switch {
+		case r.Status == "success":
+			obs = r.Observation
+		case isLegacyNoToolcallRecord(r):
+			rk := rawdata.ResumeKeyOf(*r)
+			if successTasks[rk] || seenLegacyTasks[rk] {
+				continue
+			}
+			if seenLegacyTasks == nil {
+				seenLegacyTasks = map[rawdata.ResumeKey]bool{}
+			}
+			seenLegacyTasks[rk] = true
+			obs = legacyNoToolcallObs
+		default:
 			continue
 		}
 		key, joined, ok := buildCellKey(r, cellKey)
@@ -816,8 +857,8 @@ func groupByCell(records []rawdata.Record, probeID string, cellKey []string) map
 			g = &cellGroup{key: key}
 			groups[joined] = g
 		}
-		g.obs = append(g.obs, r.Observation)
-		g.items = append(g.items, cellItem{obs: r.Observation, repeat: r.RepeatIndex})
+		g.obs = append(g.obs, obs)
+		g.items = append(g.items, cellItem{obs: obs, repeat: r.RepeatIndex})
 	}
 	return groups
 }

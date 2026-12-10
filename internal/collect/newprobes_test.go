@@ -417,3 +417,65 @@ func TestThinkEffortAnthropicCharsUnit(t *testing.T) {
 		t.Error("没有 think-effort 成功 record")
 	}
 }
+
+func TestWebReverseProxyZeroThinkingAndNoToolsCaughtAsFail(t *testing.T) {
+	// 线上渠道 36 gemini-4-carbon 真实复现：网页端逆向吞掉 tools 直接回文本，
+	// 且 usage.completion_tokens_details.reasoning_tokens 恒为 0。
+	// 修复前 toolcall 与 think-effort 全部记为 error_kind=parse 进而退化为 inconclusive；
+	// 修复后两个探针均应正常完成配对并双双判 fail。
+	suitePath := probeSuite(t)
+	st, err := suite.Load(suitePath, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TV_E2E_KEY", "sk-e2e")
+
+	baseSrv := httptest.NewServer(fakeProbeEP{degraded: false})
+	defer baseSrv.Close()
+	outA := filepath.Join(t.TempDir(), "base.rawdata.jsonl.gz")
+	if _, err := Run(context.Background(), probeConfig(t, baseSrv.URL, suitePath), st, Options{OutputPath: outA}); err != nil {
+		t.Fatal(err)
+	}
+
+	webProxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"http://googleusercontent.com/card_content/0\n北京今天晴"},"finish_reason":"stop"}],"usage":{"prompt_tokens":13,"completion_tokens":42,"completion_tokens_details":{"reasoning_tokens":0}}}`)
+	}))
+	defer webProxySrv.Close()
+
+	outB := filepath.Join(t.TempDir(), "webproxy.rawdata.jsonl.gz")
+	resCollect, err := Run(context.Background(), probeConfig(t, webProxySrv.URL, suitePath), st, Options{OutputPath: outB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resCollect.ErrorCount != 0 {
+		t.Fatalf("web-proxy 0-thinking and no-tool-call should be valid behavior observations, got ErrorCount=%d (%+v)", resCollect.ErrorCount, resCollect.ErrorSamples)
+	}
+
+	fileA, err := rawdata.Read(outA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileB, err := rawdata.Read(outB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmpRes, err := compare.Run(fileA, fileB, map[string]float64{
+		"needle":       0.01,
+		"think-effort": 0.01,
+		"toolcall":     0.05,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byProbe := map[string]string{}
+	for _, v := range cmpRes.Verdicts {
+		byProbe[v.ProbeID] = v.Verdict
+	}
+	if byProbe["toolcall"] != "fail" {
+		t.Errorf("toolcall verdict = %s, want fail", byProbe["toolcall"])
+	}
+	if byProbe["think-effort"] != "fail" {
+		t.Errorf("think-effort verdict = %s, want fail", byProbe["think-effort"])
+	}
+}

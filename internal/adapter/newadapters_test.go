@@ -396,3 +396,47 @@ func TestAnthropicParseOnceThinkingBlock(t *testing.T) {
 		t.Errorf("Content = %q", r.Content)
 	}
 }
+
+func TestUsageHasReasoningDistinguishesExplicitZeroFromOmitted(t *testing.T) {
+	// 1. openai-chat 显式返回 reasoning_tokens: 0 → HasReasoning=true, Reasoning=0
+	srvZero, _ := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":13,"completion_tokens":92,"completion_tokens_details":{"reasoning_tokens":0}}}`))
+	})
+	req, _ := openaiChatAdapter{}.Render(srvZero.URL, "k", LogicalRequest{Model: "m", Prompt: "p"}, ThinkingBlock{})
+	resp, _ := http.DefaultClient.Do(req)
+	rZero, err := openaiChatAdapter{}.ParseOnce(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rZero.Usage.HasReasoning || rZero.Usage.Reasoning != 0 {
+		t.Errorf("openai-chat explicit 0: Usage = %+v, want HasReasoning=true Reasoning=0", rZero.Usage)
+	}
+
+	// 2. openai-chat 省略 completion_tokens_details → HasReasoning=false
+	srvOmit, _ := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"choices":[{"message":{"content":"ok","reasoning_content":"想了一下"},"finish_reason":"stop"}],"usage":{"prompt_tokens":13,"completion_tokens":92}}`))
+	})
+	req2, _ := openaiChatAdapter{}.Render(srvOmit.URL, "k", LogicalRequest{Model: "m", Prompt: "p"}, ThinkingBlock{})
+	resp2, _ := http.DefaultClient.Do(req2)
+	rOmit, err := openaiChatAdapter{}.ParseOnce(resp2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rOmit.Usage.HasReasoning {
+		t.Errorf("openai-chat omitted details: Usage = %+v, want HasReasoning=false", rOmit.Usage)
+	}
+
+	// 3. openai-responses 显式返回 reasoning_tokens: 0 → HasReasoning=true
+	srvRespZero, _ := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":10,"output_tokens":5,"output_tokens_details":{"reasoning_tokens":0}}}`))
+	})
+	req3, _ := openaiResponsesAdapter{}.Render(srvRespZero.URL, "k", LogicalRequest{Model: "m", Prompt: "p"}, ThinkingBlock{})
+	resp3, _ := http.DefaultClient.Do(req3)
+	rRespZero, err := openaiResponsesAdapter{}.ParseOnce(resp3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rRespZero.Usage.HasReasoning || rRespZero.Usage.Reasoning != 0 {
+		t.Errorf("openai-responses explicit 0: Usage = %+v, want HasReasoning=true Reasoning=0", rRespZero.Usage)
+	}
+}

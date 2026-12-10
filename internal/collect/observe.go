@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/chaterm/token-verifier/internal/adapter"
+	"github.com/chaterm/token-verifier/internal/probe"
 	"github.com/chaterm/token-verifier/internal/suite"
 )
 
@@ -74,9 +75,11 @@ func ObserveNeedle(resp adapter.Response, markers []string) (json.RawMessage, er
 // ObserveThinkEffort 提取 think-effort 观测 → {"reasoning_value": n, "unit": u}。
 // 单位由协议静态决定（adapter.ReasoningUnit），不做运行时回退 ——
 // 同一 cell 内两侧单位必须一致，否则秩检验失效：
-//   - "tokens"：取 usage 上报的思考 token 数。缺失/为零记观测错误：
-//     Go 零值无法区分「端点没上报」与「思考数为 0」，让不支持上报的
-//     端点污染分布会被误判为零思考。
+//   - "tokens"：取 usage 上报的思考 token 数。0 在以下两类场景下均为有效行为观测：
+//     1) 服务端显式上报了 reasoning_tokens: 0（如 low 档合法不思考，或逆向/阉割链路零思考）；
+//     2) 响应含合法 usage 且未交付任何 reasoning_content 思考文本（确系无思考）。
+//     唯独整包缺 usage，或交付了非空 reasoning_content 却未拆分上报 reasoning_tokens 时记观测错误，
+//     避免将兼容网关未拆分字段误判为零思考。
 //   - "chars"：取交付的思考文本 rune 数（anthropic 系：usage 无独立思考
 //     字段，但 thinking 块/思考流完整交付）。**0 是有效观测**：思考文本
 //     就是观测通道本身，「没交付思考」与「思考为零」对该探针都是降级
@@ -87,10 +90,20 @@ func ObserveThinkEffort(resp adapter.Response, unit string) (json.RawMessage, er
 	if unit == "chars" {
 		value = utf8.RuneCountInString(resp.ReasoningContent)
 	} else {
-		if resp.Usage.Reasoning <= 0 {
-			return nil, fmt.Errorf("响应未上报思考 token 数（usage.reasoning=%d）", resp.Usage.Reasoning)
+		switch {
+		case resp.Usage.Reasoning > 0:
+			value = resp.Usage.Reasoning
+		case resp.Usage.Reasoning < 0:
+			return nil, fmt.Errorf("响应上报了非法负思考 token 数（usage.reasoning=%d）", resp.Usage.Reasoning)
+		case resp.Usage.HasReasoning:
+			value = 0
+		case resp.Usage.Prompt <= 0 && resp.Usage.Completion <= 0:
+			return nil, fmt.Errorf("响应缺少有效的 usage，无法观测思考 token 数")
+		case strings.TrimSpace(resp.ReasoningContent) != "":
+			return nil, fmt.Errorf("响应交付了思考文本但未上报独立思考 token 数（usage.reasoning=0）")
+		default:
+			value = 0
 		}
-		value = resp.Usage.Reasoning
 	}
 	b, err := json.Marshal(map[string]any{"reasoning_value": value, "unit": unit})
 	if err != nil {
@@ -102,11 +115,16 @@ func ObserveThinkEffort(resp adapter.Response, unit string) (json.RawMessage, er
 // ObserveToolCall 提取 toolcall 观测：首个工具名 + 参数合法性 + 是否并行
 // → {"tool": "...", "args_valid": bool, "parallel": bool, "num_calls": n}。
 // args_valid：工具名在生效工具集内且参数是合法 JSON object。
-// 无工具调用（模型直接回答文本）记观测错误 —— 那是工具调用能力缺失，
-// 不是分布里的一个取值，按错误剔除后由可用率指标另行反映。
+// 无工具调用（HTTP 200 正常返回但模型直接回答文本）记为有效行为观测 __none__（num_calls=0）：
+// 调不调工具本身属于模型/网关行为分布的一部分，记为 parse 错误会导致全不调用退化为 inconclusive 漏判。
 func ObserveToolCall(resp adapter.Response, toolNames []string) (json.RawMessage, error) {
 	if len(resp.ToolCalls) == 0 {
-		return nil, fmt.Errorf("响应没有工具调用（模型未发起 tool call）")
+		return json.Marshal(map[string]any{
+			"tool":       probe.NoToolCallSentinel,
+			"args_valid": false,
+			"parallel":   false,
+			"num_calls":  0,
+		})
 	}
 	first := resp.ToolCalls[0]
 	argsValid := false

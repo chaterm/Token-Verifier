@@ -290,6 +290,81 @@ func TestRunMutualParseFailuresExcludedFromExpectedCells(t *testing.T) {
 	}
 }
 
+func TestRunLegacyToolcallNoCallRecordsCompatFailsWhenToolsStripped(t *testing.T) {
+	// 线上渠道 36 gemini-4-carbon 真实复现：官方基线 A 5/5 正常发起 tool_call，
+	// 历史 rawdata B 5/5 因网页逆向丢弃 tools 落盘为 status=error, error_kind=parse,
+	// error_detail="响应没有工具调用（模型未发起 tool call）"（含续跑重复落盘去重验证）。
+	// 修复后应无缝映射为 __none__ 观测：5/5 配对成功，JSD=1.0 -> fail（不再退化成 inconclusive 漏判）。
+	qids := []string{"tc.v1.001", "tc.v1.002", "tc.v1.003", "tc.v1.004", "tc.v1.005"}
+	plan := map[string]any{
+		"suite_version": "v6",
+		"probes": map[string]any{
+			"toolcall": map[string]any{
+				"probe_version":   "1",
+				"repeats":         1,
+				"min_n":           1,
+				"cell_key":        []string{"question_id", "context_bucket"},
+				"context_buckets": []int{0},
+				"question_ids":    qids,
+			},
+		},
+	}
+	var recsA, recsLegacyDroppedB, recsLegacyKimiA, recsLegacyKimiB []map[string]any
+	for i, q := range qids {
+		okRec := map[string]any{
+			"probe_id": "toolcall", "question_id": q, "context_bucket": 0,
+			"protocol": "openai-chat", "transport_mode": "non_stream", "repeat_index": 0,
+			"status":      "success",
+			"observation": map[string]any{"tool": "get_weather", "args_valid": true, "parallel": false, "num_calls": 1},
+		}
+		legacyNoCall := map[string]any{
+			"probe_id": "toolcall", "question_id": q, "context_bucket": 0,
+			"protocol": "openai-chat", "transport_mode": "non_stream", "repeat_index": 0,
+			"status": "error", "http_code": 200, "error_kind": "parse",
+			"error_detail": "响应没有工具调用（模型未发起 tool call）",
+		}
+		recsA = append(recsA, okRec)
+		// 模拟 run_4eefe942453 续跑导致的同一逻辑请求两条相同 parse 记录：去重后仍只计 1 条观测
+		recsLegacyDroppedB = append(recsLegacyDroppedB, legacyNoCall, legacyNoCall)
+
+		if i < 2 {
+			recsLegacyKimiA = append(recsLegacyKimiA, legacyNoCall)
+			recsLegacyKimiB = append(recsLegacyKimiB, legacyNoCall)
+		} else {
+			recsLegacyKimiA = append(recsLegacyKimiA, okRec)
+			recsLegacyKimiB = append(recsLegacyKimiB, okRec)
+		}
+	}
+
+	a := rawFile{digest: "sha256:aa", plan: plan, records: recsA}.build(t)
+	bDropped := rawFile{digest: "sha256:aa", plan: plan, records: recsLegacyDroppedB}.build(t)
+	resDrop, err := Run(a, bDropped, map[string]float64{"toolcall": 0.05}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vDrop := resDrop.Verdicts[0]
+	if vDrop.Verdict != "fail" {
+		t.Fatalf("channel 36 stripped-tools verdict = %s (note=%s), want fail", vDrop.Verdict, vDrop.Note)
+	}
+	if vDrop.Statistic == nil || *vDrop.Statistic != 1.0 {
+		t.Errorf("statistic = %v, want 1.0", vDrop.Statistic)
+	}
+	if len(vDrop.Cells) != 5 || vDrop.Cells[0].NB != 1 {
+		t.Errorf("cells = %d (NB0=%d), want 5 cells with deduplicated NB=1", len(vDrop.Cells), vDrop.Cells[0].NB)
+	}
+
+	// Kimi K3 历史存量对照：两侧在同 2 道题上均未发起 tool call，其余 3 题一致调用 -> 5/5 全部配对 JSD=0 -> pass
+	kimiA := rawFile{digest: "sha256:aa", plan: plan, records: recsLegacyKimiA}.build(t)
+	kimiB := rawFile{digest: "sha256:aa", plan: plan, records: recsLegacyKimiB}.build(t)
+	resKimi, err := Run(kimiA, kimiB, map[string]float64{"toolcall": 0.05}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := resKimi.Verdicts[0].Verdict; got != "pass" {
+		t.Fatalf("kimi mutual legacy no-call verdict = %s (note=%s), want pass", got, resKimi.Verdicts[0].Note)
+	}
+}
+
 func TestRunMultiBucketEntireBucketHttpFailedRecordedInBuckets(t *testing.T) {
 	// 双档位（0 与 128000）：B 侧在 128000 档全部 HTTP 400 失败（0 条成功配对），在 0 档全部成功。
 	// compareBucketed 仍应在 Buckets 与 Warning 中记录 128000 为 inconclusive，整体按已判定的 0 档 rollup。

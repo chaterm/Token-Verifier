@@ -53,7 +53,7 @@ type openaiUsage struct {
 		CachedTokens int `json:"cached_tokens"`
 	} `json:"prompt_tokens_details"`
 	CompletionTokensDetails *struct {
-		ReasoningTokens int `json:"reasoning_tokens"`
+		ReasoningTokens *int `json:"reasoning_tokens"`
 	} `json:"completion_tokens_details"`
 }
 
@@ -63,8 +63,9 @@ func (u *openaiUsage) normalize() Usage {
 	if u.PromptTokensDetails != nil {
 		out.Cached = u.PromptTokensDetails.CachedTokens
 	}
-	if u.CompletionTokensDetails != nil {
-		out.Reasoning = u.CompletionTokensDetails.ReasoningTokens
+	if u.CompletionTokensDetails != nil && u.CompletionTokensDetails.ReasoningTokens != nil {
+		out.Reasoning = *u.CompletionTokensDetails.ReasoningTokens
+		out.HasReasoning = true
 	}
 	return out
 }
@@ -242,7 +243,7 @@ func (openaiChatAdapter) ParseStream(resp *http.Response, onChunk func(Chunk)) (
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return r, &ProtocolError{Kind: "parse", Detail: fmt.Sprintf("读取 SSE 流失败: %v", err)}
+		return r, wrapStreamReadErr(err)
 	}
 	// 首次出现顺序即调用顺序（index 缺省时全为 0，退化为单调用）
 	for _, idx := range toolOrder {

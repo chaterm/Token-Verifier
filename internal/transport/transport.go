@@ -413,13 +413,19 @@ func isTimeout(err error) bool {
 	return strings.Contains(msg, "Client.Timeout") || strings.Contains(msg, "context deadline exceeded")
 }
 
-// errKindOf 把 adapter 层错误映射到 error_kind。
+// errKindOf 把响应体读取或 adapter 层错误映射到 error_kind：
+//   - adapter 显式标记的 *ProtocolError（非法 JSON / 超出响应上限 / HTTP 200 内嵌 error）→ pe.Kind（protocol | parse）；
+//   - 读取响应体或 SSE 流中途超时 → timeout；
+//   - 其余底层流读取异常（对端重置、unexpected EOF、ctx 取消等）→ connection。
 func errKindOf(err error) string {
 	var pe *adapter.ProtocolError
 	if errors.As(err, &pe) {
 		return pe.Kind // protocol | parse
 	}
-	return "parse"
+	if isTimeout(err) {
+		return "timeout"
+	}
+	return "connection"
 }
 
 // msSince 毫秒耗时。

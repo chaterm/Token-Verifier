@@ -4,7 +4,9 @@
 package adapter
 
 import (
+	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -66,10 +68,11 @@ type ToolCall struct {
 
 // Usage 归一后的 token 计数。
 type Usage struct {
-	Prompt     int
-	Completion int
-	Reasoning  int
-	Cached     int
+	Prompt       int
+	Completion   int
+	Reasoning    int
+	Cached       int
+	HasReasoning bool // 响应是否显式携带了独立思考 token 计数字段（区分显式上报 0 与字段省略）
 }
 
 // Chunk 流式解析过程中的事件。
@@ -303,4 +306,13 @@ func readAll(resp *http.Response) ([]byte, error) {
 			Detail: fmt.Sprintf("响应体超过上限 %d 字节", maxResponseBodyBytes)}
 	}
 	return b, nil
+}
+
+// wrapStreamReadErr 区分单行超过 Scanner 16MB 上限（格式越界 → parse）
+// 与底层流读取 I/O 失败（超时 / 对端断流 / ctx 取消 → 保留 %w 供 transport 归类为 timeout 或 connection）。
+func wrapStreamReadErr(err error) error {
+	if errors.Is(err, bufio.ErrTooLong) {
+		return &ProtocolError{Kind: "parse", Detail: fmt.Sprintf("读取 SSE 流失败: %v", err)}
+	}
+	return fmt.Errorf("读取 SSE 流失败: %w", err)
 }

@@ -36,8 +36,13 @@ func (toolcallProbe) Meta() ProbeMeta {
 	}
 }
 
+// NoToolCallSentinel 表示 HTTP 200 正常响应但模型未发起任何工具调用（直接回答纯文本）。
+// 它作为工具选择分布中的一个离散取值参与 JSD（捕获上游丢弃 tools 或模型丧失调用能力），
+// 但不计入 args_valid 参数语法合法率分母，保持「调不调工具」与「参数 JSON 合不合法」严格正交。
+const NoToolCallSentinel = "__none__"
+
 // toolcallObs 观测结构：{"tool": "get_weather", "args_valid": true,
-// "parallel": false, "num_calls": 1}。tool 为首个调用的工具名。
+// "parallel": false, "num_calls": 1}；未调用工具时 tool 为 "__none__", num_calls 为 0。
 type toolcallObs struct {
 	Tool      string `json:"tool"`
 	ArgsValid bool   `json:"args_valid"`
@@ -173,10 +178,13 @@ func toolNameDist(obs []toolcallObs) stats.Dist {
 	return d
 }
 
-// validCounts [valid, invalid] 计数。
+// validCounts 实际发起调用样本的 [valid, invalid] 计数（未发起调用的 __none__ 不计入参数语法分母）。
 func validCounts(obs []toolcallObs) (int, int) {
 	v, i := 0, 0
 	for _, o := range obs {
+		if o.Tool == NoToolCallSentinel || o.NumCalls == 0 {
+			continue
+		}
 		if o.ArgsValid {
 			v++
 		} else {

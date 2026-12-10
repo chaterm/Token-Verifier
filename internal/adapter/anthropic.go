@@ -235,7 +235,7 @@ func (anthropicAdapter) ParseStream(resp *http.Response, onChunk func(Chunk)) (R
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return r, &ProtocolError{Kind: "parse", Detail: fmt.Sprintf("读取 SSE 流失败: %v", err)}
+		return r, wrapStreamReadErr(err)
 	}
 	for _, idx := range toolOrder {
 		acc := toolAcc[idx]

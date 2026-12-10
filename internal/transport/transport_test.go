@@ -427,3 +427,87 @@ func TestRunnerOnTaskDoneOncePerTask(t *testing.T) {
 		t.Error("应至少有一个任务发生重试（否则没测到重试场景）")
 	}
 }
+
+// TestStreamMidBodyTimeoutClassifiedAsTimeoutAndRetried 流式响应已返回 HTTP 200 头，
+// 但在读取 SSE 流中途超时（Client.Timeout）时，必须归类为 timeout 而非 parse，
+// 从而触发 Runner 退避重试与 AIMD 并发收缩。
+func TestStreamMidBodyTimeoutClassifiedAsTimeoutAndRetried(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		if fl, ok := w.(http.Flusher); ok {
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"1\"}}]}\n\n")
+			fl.Flush()
+		}
+		if n == 1 {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(1500 * time.Millisecond):
+			}
+			return
+		}
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"2\"}}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	oa, _ := adapter.Get("openai-chat")
+	c := New(Options{MaxConcurrency: 1, TimeoutSec: 1, MaxAttempts: 2, BackoffBaseMs: 5, BackoffMaxMs: 10})
+	runner := NewRunner(c)
+	var results []Result
+	runner.Run(context.Background(), []Task{{
+		Adapter: oa, BaseURL: srv.URL, TransportMode: "stream",
+		Logical: adapter.LogicalRequest{Model: "m", Prompt: "p", Stream: true},
+	}}, func(idx, attempt int, res Result) {
+		results = append(results, res)
+	})
+
+	if len(results) != 2 {
+		t.Fatalf("attempts = %d (first kind=%q msg=%q), want 2", len(results), results[0].ErrorKind, results[0].ErrorMsg)
+	}
+	if results[0].ErrorKind != "timeout" {
+		t.Errorf("attempt 0 ErrorKind = %q, want timeout (msg=%s)", results[0].ErrorKind, results[0].ErrorMsg)
+	}
+	if results[1].ErrorKind != "" || results[1].Response.Content != "12" {
+		t.Errorf("attempt 1 = %+v, want success with content '12'", results[1])
+	}
+}
+
+// TestMidBodyDisconnectClassifiedAsConnection 响应体或 SSE 流中途连接异常断开（unexpected EOF），
+// 应归类为 connection 而非 parse（测试三类协议适配器）。
+func TestMidBodyDisconnectClassifiedAsConnection(t *testing.T) {
+	for _, protoID := range []string{"openai-chat", "anthropic-messages", "openai-responses"} {
+		for _, mode := range []string{"stream", "non_stream"} {
+			t.Run(protoID+"/"+mode, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					hj, ok := w.(http.Hijacker)
+					if !ok {
+						t.Fatal("httptest server does not support Hijacker")
+					}
+					conn, buf, err := hj.Hijack()
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n\r\n5\r\nhello")
+					_ = buf.Flush()
+					_ = conn.Close() // 未写终止 chunk 即断开 → io.ErrUnexpectedEOF
+				}))
+				defer srv.Close()
+
+				ad, ok := adapter.Get(protoID)
+				if !ok {
+					t.Fatalf("adapter %s not found", protoID)
+				}
+				c := New(Options{MaxConcurrency: 1, TimeoutSec: 5, MaxAttempts: 1})
+				res := c.Do(context.Background(), Task{
+					Adapter: ad, BaseURL: srv.URL, TransportMode: mode,
+					Logical: adapter.LogicalRequest{Model: "m", Prompt: "p", Stream: mode == "stream"},
+				})
+				if res.ErrorKind != "connection" {
+					t.Errorf("ErrorKind = %q, want connection (msg=%s)", res.ErrorKind, res.ErrorMsg)
+				}
+			})
+		}
+	}
+}

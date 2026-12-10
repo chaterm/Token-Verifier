@@ -105,7 +105,7 @@ type responsesUsage struct {
 		CachedTokens int `json:"cached_tokens"`
 	} `json:"input_tokens_details"`
 	OutputTokensDetails *struct {
-		ReasoningTokens int `json:"reasoning_tokens"`
+		ReasoningTokens *int `json:"reasoning_tokens"`
 	} `json:"output_tokens_details"`
 }
 
@@ -115,8 +115,9 @@ func (u *responsesUsage) normalize() Usage {
 	if u.InputTokensDetails != nil {
 		out.Cached = u.InputTokensDetails.CachedTokens
 	}
-	if u.OutputTokensDetails != nil {
-		out.Reasoning = u.OutputTokensDetails.ReasoningTokens
+	if u.OutputTokensDetails != nil && u.OutputTokensDetails.ReasoningTokens != nil {
+		out.Reasoning = *u.OutputTokensDetails.ReasoningTokens
+		out.HasReasoning = true
 	}
 	return out
 }
@@ -249,7 +250,7 @@ func (openaiResponsesAdapter) ParseStream(resp *http.Response, onChunk func(Chun
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return r, &ProtocolError{Kind: "parse", Detail: fmt.Sprintf("读取 SSE 流失败: %v", err)}
+		return r, wrapStreamReadErr(err)
 	}
 	return r, nil
 }
