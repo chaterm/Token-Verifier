@@ -440,3 +440,62 @@ func TestUsageHasReasoningDistinguishesExplicitZeroFromOmitted(t *testing.T) {
 		t.Errorf("openai-responses explicit 0: Usage = %+v, want HasReasoning=true Reasoning=0", rRespZero.Usage)
 	}
 }
+
+// redacted_thinking 只计数、不进 ReasoningContent：其载荷是签名/占位而非真实
+// 思考文本，计入会让 chars 口径失真并破坏历史基线可比性。
+func TestAnthropicRedactedThinkingCountedNotCountedAsChars(t *testing.T) {
+	srv, _ := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"content":[{"type":"thinking","thinking":"先想两步"},{"type":"redacted_thinking","data":"EqQBCgIYAh"},{"type":"redacted_thinking","data":"EqQBCgIYAh"},{"type":"text","text":"391"}],"usage":{"input_tokens":20,"output_tokens":12}}`))
+	})
+	req, err := anthropicAdapter{}.Render(srv.URL, "k", LogicalRequest{Model: "m", Prompt: "p"}, ThinkingBlock{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := anthropicAdapter{}.ParseOnce(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ReasoningContent != "先想两步" {
+		t.Errorf("ReasoningContent = %q, want 仅真实思考文本", got.ReasoningContent)
+	}
+	if got.RedactedThinkingBlocks != 2 {
+		t.Errorf("RedactedThinkingBlocks = %d, want 2", got.RedactedThinkingBlocks)
+	}
+	if got.Content != "391" {
+		t.Errorf("Content = %q", got.Content)
+	}
+}
+
+func TestAnthropicRedactedThinkingStream(t *testing.T) {
+	srv, _ := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20}}}\n\n")
+		io.WriteString(w, "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"redacted_thinking\"}}\n\n")
+		io.WriteString(w, "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\"}}\n\n")
+		io.WriteString(w, "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"想\"}}\n\n")
+		io.WriteString(w, "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"391\"}}\n\n")
+		io.WriteString(w, "data: {\"type\":\"message_stop\"}\n\n")
+	})
+	req, err := anthropicAdapter{}.Render(srv.URL, "k", LogicalRequest{Model: "m", Prompt: "p", Stream: true}, ThinkingBlock{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := anthropicAdapter{}.ParseStream(resp, func(Chunk) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ReasoningContent != "想" {
+		t.Errorf("ReasoningContent = %q, want 想", got.ReasoningContent)
+	}
+	if got.RedactedThinkingBlocks != 1 {
+		t.Errorf("RedactedThinkingBlocks = %d, want 1", got.RedactedThinkingBlocks)
+	}
+}

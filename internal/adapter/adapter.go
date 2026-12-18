@@ -57,6 +57,11 @@ type Response struct {
 	FinishReason     string
 	Usage            Usage // Prompt/Completion/Reasoning/Cached 已归一
 	ToolCalls        []ToolCall
+	// RedactedThinkingBlocks 响应里被网关隐去的思考块数（anthropic 的
+	// redacted_thinking）。**不计入 ReasoningContent**：其载荷是签名/占位而非
+	// 真实思考文本，计入 chars 会污染 think-effort 的分布与历史基线可比性。
+	// 只用于让观测侧区分「确实没思考」与「思考了但不可见」。
+	RedactedThinkingBlocks int
 }
 
 // ToolCall 一次工具调用的归一形态。Args 为参数 JSON 原文
@@ -197,15 +202,16 @@ func DeepMerge(a, b map[string]any) map[string]any {
 // ExpandPlaceholders 递归替换 ${thinking_effort}：整个值恰为占位符 → 整体替换并保留
 // 映射值类型；嵌在更长字符串中 → 文本插值。未提供映射时占位符保留原样（不应发生，
 // 校验已保证占位符只在有 effort_map 的 enabled 块中出现）。
+// 占位符字面量取自 config.EffortPlaceholder（单一来源，校验与渲染不会各写一份）。
 func ExpandPlaceholders(v any, effortVal any) any {
 	switch t := v.(type) {
 	case string:
 		if effortVal != nil {
-			if t == "${thinking_effort}" {
+			if t == config.EffortPlaceholder {
 				return effortVal // 类型保留
 			}
-			if strings.Contains(t, "${thinking_effort}") {
-				return strings.ReplaceAll(t, "${thinking_effort}", fmt.Sprintf("%v", effortVal))
+			if strings.Contains(t, config.EffortPlaceholder) {
+				return strings.ReplaceAll(t, config.EffortPlaceholder, fmt.Sprintf("%v", effortVal))
 			}
 		}
 		return t

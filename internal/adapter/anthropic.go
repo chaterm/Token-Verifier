@@ -125,6 +125,9 @@ func (anthropicAdapter) ParseOnce(resp *http.Response) (Response, error) {
 			r.Content += c.Text
 		case "thinking":
 			r.ReasoningContent += c.Thinking
+		case "redacted_thinking":
+			// 思考被网关隐去：只计数，不进 ReasoningContent（见 Response 字段注释）。
+			r.RedactedThinkingBlocks++
 		case "tool_use":
 			r.ToolCalls = append(r.ToolCalls, ToolCall{Name: c.Name, Args: c.Input})
 		}
@@ -194,9 +197,15 @@ func (anthropicAdapter) ParseStream(resp *http.Response, onChunk func(Chunk)) (R
 				r.Usage.Prompt = ev.Message.Usage.InputTokens
 			}
 		case "content_block_start":
-			if ev.ContentBlock != nil && ev.ContentBlock.Type == "tool_use" && ev.Index != nil {
-				toolAcc[*ev.Index] = &toolAccum{Name: ev.ContentBlock.Name}
-				toolOrder = append(toolOrder, *ev.Index)
+			if ev.ContentBlock != nil && ev.Index != nil {
+				switch ev.ContentBlock.Type {
+				case "tool_use":
+					toolAcc[*ev.Index] = &toolAccum{Name: ev.ContentBlock.Name}
+					toolOrder = append(toolOrder, *ev.Index)
+				case "redacted_thinking":
+					// 思考被网关隐去：只计数（流式无对应 delta）。
+					r.RedactedThinkingBlocks++
+				}
 			}
 		case "content_block_delta":
 			if ev.Delta == nil {

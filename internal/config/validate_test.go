@@ -632,3 +632,139 @@ func TestLoadErrorMessagesIncludePath(t *testing.T) {
 		t.Errorf("解析失败应含文件名: %v", err)
 	}
 }
+
+// 备选方言与主块同等校验：它们同样会被探针渲染成真实请求体。
+func TestValidateAlternativesReservedField(t *testing.T) {
+	suitePath := makeSuite(t)
+	y := `version: 1
+target:
+  base_url: https://api.example.com
+  api_key_env: TV_TEST_KEY
+  model: m
+  protocols:
+    - id: anthropic-messages
+      weight: 1.0
+      transport: { stream: 1.0, non_stream: 0.0 }
+      thinking:
+        enabled:
+          effort_map: { low: low }
+          body_overrides: { thinking: { type: adaptive } }
+      thinking_alternatives:
+        - enabled:
+            effort_map: { low: 1024 }
+            body_overrides: { model: hack }
+suite:
+  path: ` + suitePath + `
+probes:
+  onetoken: { enabled: true, repeats: 20, context_buckets: [0] }
+`
+	cfg := writeTemp(t, y)
+	err := cfg.Validate(onetokenItems(), func(string) {})
+	if err == nil || !strings.Contains(err.Error(), "保留字段") {
+		t.Errorf("备选块含保留字段应报错: %v", err)
+	}
+	if err != nil && !strings.Contains(err.Error(), "thinking_alternatives[0]") {
+		t.Errorf("错误信息应定位到备选块: %v", err)
+	}
+}
+
+func TestValidateAlternativesPlaceholderInDisabled(t *testing.T) {
+	suitePath := makeSuite(t)
+	y := `version: 1
+target:
+  base_url: https://api.example.com
+  api_key_env: TV_TEST_KEY
+  model: m
+  protocols:
+    - id: anthropic-messages
+      weight: 1.0
+      transport: { stream: 1.0, non_stream: 0.0 }
+      thinking:
+        enabled:
+          effort_map: { low: low }
+          body_overrides: { thinking: { type: adaptive } }
+      thinking_alternatives:
+        - disabled:
+            body_overrides: { foo: "${thinking_effort}" }
+suite:
+  path: ` + suitePath + `
+probes:
+  onetoken: { enabled: true, repeats: 20, context_buckets: [0] }
+`
+	cfg := writeTemp(t, y)
+	err := cfg.Validate(onetokenItems(), func(string) {})
+	if err == nil || !strings.Contains(err.Error(), "${thinking_effort}") {
+		t.Errorf("备选 disabled 块含占位符应报错: %v", err)
+	}
+}
+
+// 备选不要求覆盖题目用到的 effort 级别：正式采集只用主块。
+func TestValidateAlternativesNeedNotCoverSuiteEfforts(t *testing.T) {
+	suitePath := makeSuite(t)
+	y := `version: 1
+target:
+  base_url: https://api.example.com
+  api_key_env: TV_TEST_KEY
+  model: m
+  protocols:
+    - id: anthropic-messages
+      weight: 1.0
+      transport: { stream: 1.0, non_stream: 0.0 }
+      thinking:
+        enabled:
+          effort_map: { low: low, medium: medium, high: high }
+          body_overrides: { output_config: { effort: "${thinking_effort}" } }
+      thinking_alternatives:
+        - enabled:
+            effort_map: { high: 16384 }
+            body_overrides: { thinking: { type: enabled, budget_tokens: "${thinking_effort}" } }
+suite:
+  path: ` + suitePath + `
+probes:
+  onetoken: { enabled: true, repeats: 20, context_buckets: [0] }
+`
+	cfg := writeTemp(t, y)
+	if err := cfg.Validate(onetokenItems(), func(string) {}); err != nil {
+		t.Fatalf("备选缺档位不应报错: %v", err)
+	}
+	if len(cfg.Target.Protocols[0].ThinkingAlternatives) != 1 {
+		t.Fatalf("备选应被解析: %+v", cfg.Target.Protocols[0].ThinkingAlternatives)
+	}
+}
+
+// config.example.yaml 是用户抄配置的起点，必须始终可加载并通过结构校验 ——
+// 示例写坏（比如 effort_map 类型与 body_overrides 形态对不上）比没有示例更糟。
+func TestExampleConfigStaysValid(t *testing.T) {
+	t.Setenv("TARGET_API_KEY", "sk-dummy")
+	f, err := Load(filepath.Join("..", "..", "config.example.yaml"))
+	if err != nil {
+		t.Fatalf("config.example.yaml 加载失败: %v", err)
+	}
+	// 示例里的 suite.path 相对仓库根，测试跑在 internal/config 下；换成临时题库
+	// 只为让结构校验走完，题库本身不是本用例的检查对象。
+	f.Suite.Path = makeSuite(t)
+	if err := f.ValidateStructure(); err != nil {
+		t.Fatalf("config.example.yaml 结构校验失败: %v", err)
+	}
+	for i, p := range f.Target.Protocols {
+		if p.ID != "anthropic-messages" {
+			continue
+		}
+		if len(p.ThinkingAlternatives) == 0 {
+			t.Errorf("protocols[%d] 应演示 thinking_alternatives", i)
+		}
+		// effort_map 的值类型必须与 body_overrides 的形态自洽：字符串档位配
+		// budget_tokens 会渲染出 budget_tokens: "low"，端点必 400。
+		for _, blk := range append([]ThinkingBlock{p.Thinking}, p.ThinkingAlternatives...) {
+			th, _ := blk.Enabled.BodyOverrides["thinking"].(map[string]any)
+			if _, hasBudget := th["budget_tokens"]; !hasBudget {
+				continue
+			}
+			for k, v := range blk.Enabled.EffortMap {
+				if _, isString := v.(string); isString {
+					t.Errorf("protocols[%d] effort_map[%q] 是字符串档位却注入 budget_tokens，形态不自洽", i, k)
+				}
+			}
+		}
+	}
+}

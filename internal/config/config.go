@@ -48,6 +48,12 @@ type ProtocolConfig struct {
 	Capabilities Capabilities  `yaml:"capabilities" json:"capabilities"`
 	Transport    TransportMix  `yaml:"transport" json:"transport"`
 	Thinking     ThinkingBlock `yaml:"thinking" json:"thinking"`
+	// ThinkingAlternatives 备选思考方言：与主块互斥的 wire 形态（如 anthropic 的
+	// thinking.budget_tokens 与 thinking.type=adaptive + output_config.effort）。
+	// **只服务参数实测，不参与正式采集** —— 探针逐个回放、实测裁决，命中后由
+	// 调用方提升为主块并清空本字段。方言知识因此只存在于预设一处，探针与采集
+	// 都不含任何厂商专属分支。
+	ThinkingAlternatives []ThinkingBlock `yaml:"thinking_alternatives" json:"thinking_alternatives,omitempty"`
 }
 
 // Capabilities 声明式能力。工具信任声明，不做探测。
@@ -481,28 +487,46 @@ func (f *File) validateProbesAndOverrides(suiteItems map[string][]SuiteItemInfo,
 		}
 	}
 	for i, p := range f.Target.Protocols {
-		for _, blk := range []struct {
-			name string
-			mode ThinkingMode
-		}{
-			{"disabled", p.Thinking.Disabled},
-			{"enabled", p.Thinking.Enabled},
-		} {
-			loc := fmt.Sprintf("target.protocols[%d].thinking.%s.body_overrides", i, blk.name)
-			if err := checkReserved(blk.mode.BodyOverrides, loc); err != nil {
+		if err := checkThinkingBlock(p.Thinking, fmt.Sprintf("target.protocols[%d] (%s).thinking", i, p.ID), tempPath); err != nil {
+			return err
+		}
+		// 备选方言与主块同等校验（保留字段、占位符、温度路径冲突）：它们同样会被
+		// 探针渲染成真实请求体，校验标准不能低于主块。备选不要求覆盖题库用到的
+		// effort 级别 —— 实测未命中就不会被提升为主块。
+		for j, alt := range p.ThinkingAlternatives {
+			if err := checkThinkingBlock(alt, fmt.Sprintf("target.protocols[%d] (%s).thinking_alternatives[%d]", i, p.ID, j), tempPath); err != nil {
 				return err
 			}
-			// ${thinking_effort} 只许出现在存在 effort_map 的 enabled 块
-			if blk.name == "disabled" || len(blk.mode.EffortMap) == 0 {
-				if containsEffortPlaceholder(blk.mode.BodyOverrides) {
-					return fmt.Errorf("%s: ${thinking_effort} 只能出现在存在 effort_map 的 enabled 块中", loc)
-				}
+		}
+	}
+	return nil
+}
+
+// checkThinkingBlock 校验一个思考块的注入合法性（SPEC-CONFIG §10 的 15-17）：
+// 保留字段、${thinking_effort} 出现位置、enabled 块与 temperature_field 的路径冲突。
+// loc 是该块的配置路径前缀，错误信息据此定位。
+func checkThinkingBlock(blk ThinkingBlock, loc, tempPath string) error {
+	for _, m := range []struct {
+		name string
+		mode ThinkingMode
+	}{
+		{"disabled", blk.Disabled},
+		{"enabled", blk.Enabled},
+	} {
+		ovLoc := loc + "." + m.name + ".body_overrides"
+		if err := checkReserved(m.mode.BodyOverrides, ovLoc); err != nil {
+			return err
+		}
+		// ${thinking_effort} 只许出现在存在 effort_map 的 enabled 块
+		if m.name == "disabled" || len(m.mode.EffortMap) == 0 {
+			if containsEffortPlaceholder(m.mode.BodyOverrides) {
+				return fmt.Errorf("%s: %s 只能出现在存在 effort_map 的 enabled 块中", ovLoc, EffortPlaceholder)
 			}
 		}
-		// enabled.body_overrides 与 temperature_field 指向同一路径 → 冲突
-		if pathExists(p.Thinking.Enabled.BodyOverrides, tempPath) {
-			return fmt.Errorf("target.protocols[%d] (%s): thinking.enabled.body_overrides 与 request.temperature_field 指向同一路径 %q", i, p.ID, tempPath)
-		}
+	}
+	// enabled.body_overrides 与 temperature_field 指向同一路径 → 冲突
+	if pathExists(blk.Enabled.BodyOverrides, tempPath) {
+		return fmt.Errorf("%s: thinking.enabled.body_overrides 与 request.temperature_field 指向同一路径 %q", loc, tempPath)
 	}
 	return nil
 }
@@ -566,13 +590,15 @@ func checkReserved(ov map[string]any, loc string) error {
 	return nil
 }
 
-const effortPlaceholder = "${thinking_effort}"
+// EffortPlaceholder 思考强度占位符（单一来源：校验与 adapter 渲染共用，
+// 避免字面量散落在多处后一处改动、另一处静默失效）。
+const EffortPlaceholder = "${thinking_effort}"
 
 // containsEffortPlaceholder 递归查找占位符。
 func containsEffortPlaceholder(v any) bool {
 	switch t := v.(type) {
 	case string:
-		return strings.Contains(t, effortPlaceholder)
+		return strings.Contains(t, EffortPlaceholder)
 	case map[string]any:
 		for _, x := range t {
 			if containsEffortPlaceholder(x) {

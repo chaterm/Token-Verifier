@@ -41,9 +41,11 @@ func (thinkEffortProbe) Meta() ProbeMeta {
 // thinkEffortObs 观测结构：{"reasoning_value": 512, "unit": "tokens"}。
 // unit ∈ {tokens, chars}，由采集侧按协议写入（adapter.ReasoningUnit）。
 // 跨单位混比在采集期就被 cell_key 的 protocol 分层排除，这里只需校验形状。
+// reasoning_redacted 是可选标记（网关隐去了思考块），不参与检验，只进报告。
 type thinkEffortObs struct {
-	ReasoningValue int    `json:"reasoning_value"`
-	Unit           string `json:"unit"`
+	ReasoningValue    int    `json:"reasoning_value"`
+	Unit              string `json:"unit"`
+	ReasoningRedacted int    `json:"reasoning_redacted"`
 }
 
 func (p thinkEffortProbe) Compare(pairs []CellPair, threshold float64, minN int) Verdict {
@@ -62,6 +64,11 @@ func (p thinkEffortProbe) Compare(pairs []CellPair, threshold float64, minN int)
 		detail := CellDetail{Key: pair.Key, NA: len(a), NB: len(b)}
 		if badA+badB > 0 {
 			detail.Extra = map[string]any{"parse_failed": badA + badB}
+		}
+		// 思考被网关隐去的观测数：不改判定（reasoning_value 口径不变），只让报告
+		// 能把「确实没思考」与「思考了但不可见」区分开。
+		if ra, rb := countRedacted(pair.A), countRedacted(pair.B); ra > 0 || rb > 0 {
+			detail.Extra = mergeExtra(detail.Extra, map[string]any{"redacted_a": ra, "redacted_b": rb})
 		}
 		if len(a) < minN || len(b) < minN {
 			detail.Insufficient = true
@@ -155,6 +162,22 @@ func parseReasoningValues(obs []Observation) ([]float64, string, int) {
 		out = append(out, float64(o.ReasoningValue))
 	}
 	return out, unit, bad
+}
+
+// countRedacted 统计该侧有多少观测的思考被网关隐去（redacted_thinking）。
+// 解析失败的观测不计入 —— 形状都读不出来时无从判断标记是否存在。
+func countRedacted(obs []Observation) int {
+	n := 0
+	for _, raw := range obs {
+		var o thinkEffortObs
+		if err := json.Unmarshal(raw, &o); err != nil {
+			continue
+		}
+		if o.ReasoningRedacted > 0 {
+			n++
+		}
+	}
+	return n
 }
 
 // mergeExtra 合并 Extra map（nil 安全）。

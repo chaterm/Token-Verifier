@@ -46,22 +46,39 @@ target:
     # 注意：anthropic-messages 的 usage 无独立思考 token 字段，think-effort
     # 探针对本协议改用交付的思考文本字数做观测（unit=chars），cell 按协议
     # 分层、不与 tokens 混比。协议 weight 小时记得 repeats 要配够 min_n。
+    #
+    # 思考字段名是移动目标：Claude 4.7 起不再接受 thinking.budget_tokens，改用
+    # thinking.type=adaptive + output_config.effort 传枚举档位；5.5 / fable 系更是
+    # 常开思考、关不掉。工具因此不写死任何厂商形态 —— 主块放当前主流形态，其余
+    # 形态放进 thinking_alternatives 交给参数实测裁决。
     - id: anthropic-messages
       path: /v1/messages
       weight: 1
       capabilities: { stream: true, tools: true, thinking: true, temperature: true, context_window: 200000 }
       transport: { stream: 1.0, non_stream: 0.0 }
       thinking:
+        # disabled 留空 = 请求体完全不发 thinking 参数（omit）。常开思考的模型只能
+        # 如此；实测确认某个关闭字段真能抑制思考时再填具体字段。
         disabled:
-          body_overrides:
-            thinking:
-              type: disabled
+          body_overrides: {}
         enabled:
           effort_map: { low: low, medium: medium, high: high }
           body_overrides:
-            thinking:
-              type: enabled
-              budget_tokens: "${thinking_effort}"
+            thinking: { type: adaptive }
+            output_config: { effort: "${thinking_effort}" }
+      # 备选方言：只服务参数实测，不参与正式采集。主块的档位全部被网关拒绝时，
+      # 探针才逐个回放备选；命中的那个由上层提升为主块并清空本段。
+      # 下面是 Claude 4.6 及更早的 budget_tokens 形态。
+      thinking_alternatives:
+        - disabled:
+            body_overrides:
+              thinking: { type: disabled }
+          enabled:
+            effort_map: { low: 1024, medium: 4096, high: 16384 }
+            body_overrides:
+              thinking:
+                type: enabled
+                budget_tokens: "${thinking_effort}"
 
     # Responses 风格端点（POST {base}/responses，input 数组 + output 数组）。
     # 适配器默认在请求体带 reasoning: {effort: high, summary: auto}，

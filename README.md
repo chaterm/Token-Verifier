@@ -177,13 +177,23 @@ target:
       transport: { stream: 1.0, non_stream: 0.0 }
       thinking:
         disabled:
-          body_overrides: {}
+          body_overrides: {}       # omit：请求体完全不发 thinking 参数
         enabled:
-          effort_map: { low: 1024, medium: 4096, high: 16384 }
+          effort_map: { low: low, medium: medium, high: high }
           body_overrides:
-            thinking:
-              type: enabled
-              budget_tokens: "${thinking_effort}"
+            thinking: { type: adaptive }
+            output_config: { effort: "${thinking_effort}" }
+      # 备选方言：只服务参数实测，不参与正式采集；主块全被拒时探针才回放。
+      thinking_alternatives:
+        - disabled:
+            body_overrides:
+              thinking: { type: disabled }
+          enabled:
+            effort_map: { low: 1024, medium: 4096, high: 16384 }
+            body_overrides:
+              thinking:
+                type: enabled
+                budget_tokens: "${thinking_effort}"
 
 suite:
   path: ./suite.yaml           # the question bank; an external file, see SPEC-SUITE.md

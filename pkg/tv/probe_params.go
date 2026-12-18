@@ -2,6 +2,7 @@ package tv
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
@@ -95,6 +96,22 @@ type ParamProbeConfiguredEffort struct {
 	Error           string `json:"error,omitempty"`
 }
 
+// ParamProbeDialectResult 单个思考方言（主块或备选）的实测结论。
+// Index = -1 表示主块 thinking；>=0 表示 thinking_alternatives 的下标。
+// 调用方据此裁决：挑第一个有档位被接受的方言提升为主块。
+type ParamProbeDialectResult struct {
+	Index           int                   `json:"index"`
+	AcceptedEfforts []string              `json:"accepted_efforts"`
+	Rejected        []ParamProbeRejection `json:"rejected"`
+	DisabledOK      *bool                 `json:"disabled_ok,omitempty"`
+	// DisabledEffective 该方言的 disabled 块是否真正抑制了思考（成功且无思考）。
+	DisabledEffective *bool  `json:"disabled_effective,omitempty"`
+	DisabledReason    string `json:"disabled_error,omitempty"`
+	// Block 该方言实际试过的思考块。回写方据此把命中的备选提升为主块 ——
+	// 备选可能只是探针运行时按需补的（端点库里没有），不带块就无处可取。
+	Block *config.ThinkingBlock `json:"block,omitempty"`
+}
+
 // ParamProbeTemperatureSummary 温度兼容性汇总。
 type ParamProbeTemperatureSummary struct {
 	OmittedOK *bool                 `json:"omitted_ok,omitempty"`
@@ -104,16 +121,28 @@ type ParamProbeTemperatureSummary struct {
 
 // ParamProbeThinkingSummary 思考开关与档位兼容性汇总。
 type ParamProbeThinkingSummary struct {
-	EffectiveTemperature       *float64                              `json:"effective_temperature,omitempty"`
-	DefaultProducesReasoning   *bool                                 `json:"default_produces_reasoning,omitempty"`
-	DisableAccepted            []string                              `json:"disable_accepted"`
-	DisableEffective           []string                              `json:"disable_effective"`
-	DisableRejected            []ParamProbeRejection                 `json:"disable_rejected"`
-	EffortAccepted             []ParamProbeEffortResult              `json:"effort_accepted"`
-	EffortRejected             []ParamProbeRejection                 `json:"effort_rejected"`
-	ConfiguredDisabledOK       *bool                                 `json:"configured_disabled_ok,omitempty"`
-	ConfiguredDisabledReasonTk int                                   `json:"configured_disabled_reasoning_tokens,omitempty"`
-	ConfiguredEfforts          map[string]ParamProbeConfiguredEffort `json:"configured_efforts,omitempty"`
+	EffectiveTemperature       *float64                 `json:"effective_temperature,omitempty"`
+	DefaultProducesReasoning   *bool                    `json:"default_produces_reasoning,omitempty"`
+	DisableAccepted            []string                 `json:"disable_accepted"`
+	DisableEffective           []string                 `json:"disable_effective"`
+	DisableRejected            []ParamProbeRejection    `json:"disable_rejected"`
+	EffortAccepted             []ParamProbeEffortResult `json:"effort_accepted"`
+	EffortRejected             []ParamProbeRejection    `json:"effort_rejected"`
+	ConfiguredDisabledOK       *bool                    `json:"configured_disabled_ok,omitempty"`
+	ConfiguredDisabledReasonTk int                      `json:"configured_disabled_reasoning_tokens,omitempty"`
+	// ConfiguredDisabledEffective 已配 disabled 块是否**真正**抑制了思考。
+	// 请求成功（ConfiguredDisabledOK）不等于关掉了思考：常开思考的模型对
+	// disabled 块照样返回 200 并照常思考，只有这个字段能区分。
+	ConfiguredDisabledEffective *bool                                 `json:"configured_disabled_effective,omitempty"`
+	ConfiguredEfforts           map[string]ParamProbeConfiguredEffort `json:"configured_efforts,omitempty"`
+	// OmitEffective 真 omit（请求体完全不带任何思考参数）是否成功且确实无思考。
+	// 单独成字段而非混进 DisableAccepted/Effective：omit 是「不发参数」而非某个
+	// 具体关闭字段，语义不同，也不应挤掉更明确的关闭方式（保持 DisableEffective[0]
+	// 指向最具体的关闭字段）。
+	OmitEffective *bool `json:"omit_effective,omitempty"`
+	// Dialects 逐方言结论（主块 + 实际试过的备选）。备选只在主块无任何档位
+	// 被接受时才试，因此本列表不一定覆盖全部 thinking_alternatives。
+	Dialects []ParamProbeDialectResult `json:"dialects,omitempty"`
 }
 
 // ParamProbeResult 端点参数兼容性实测总报告。
@@ -143,6 +172,10 @@ type paramProbePlanCase struct {
 	temperature *float64
 	overrides   map[string]any
 	stream      bool
+	// dialect 所属思考方言：-1 = 主块 thinking；>=0 = thinking_alternatives 下标。
+	dialect int
+	// block 该用例所属方言的思考块（回写方据此提升命中的备选）。
+	block *config.ThinkingBlock
 }
 
 // ProbeEndpointParams 对端点执行轻量参数兼容性探测（温度省略/0/1/自定义、当前思考配置、
@@ -367,56 +400,30 @@ func ProbeEndpointParams(
 		thinkingTemp = &v
 	}
 
-	// 阶段 2：当前已配思考块 + 关闭方式发现 + effort 档位发现 + 自定义用例
+	// 阶段 2：主块（已配思考块 + 关闭方式发现 + 显式 effort 候选 + 自定义用例）。
+	// 备选方言（thinking_alternatives）只在主块没有任何档位被接受时才试 —— 先验
+	// 猜对时不必为备选付请求代价，猜错时靠实测兜底。
 	var stage2 []paramProbePlanCase
 
 	if includeConfigured {
-		disabledOV := adapter.DeepMerge(baseOV, proto.Thinking.Disabled.BodyOverrides)
-		stage2 = append(stage2, paramProbePlanCase{
-			category:    "thinking_configured",
-			label:       "configured:disabled",
-			valueTag:    "disabled",
-			prompt:      paramProbeThinkingPrompt,
-			maxTokens:   512,
-			temperature: thinkingTemp,
-			overrides:   disabledOV,
-			stream:      mode == "stream",
-		})
-		if len(proto.Thinking.Enabled.EffortMap) > 0 {
-			keys := make([]string, 0, len(proto.Thinking.Enabled.EffortMap))
-			for k := range proto.Thinking.Enabled.EffortMap {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			for _, k := range keys {
-				mapped := proto.Thinking.Enabled.EffortMap[k]
-				expanded, _ := adapter.ExpandPlaceholders(proto.Thinking.Enabled.BodyOverrides, mapped).(map[string]any)
-				ov := adapter.DeepMerge(baseOV, expanded)
-				stage2 = append(stage2, paramProbePlanCase{
-					category:    "thinking_configured",
-					label:       "configured:effort:" + k,
-					valueTag:    k,
-					mappedValue: mapped,
-					prompt:      paramProbeThinkingPrompt,
-					maxTokens:   512,
-					temperature: thinkingTemp,
-					overrides:   ov,
-					stream:      mode == "stream",
-				})
-			}
+		planned, err := planConfiguredBlock(proto.Thinking, primaryDialect, "", baseOV, thinkingTemp, mode == "stream")
+		if err != nil {
+			return nil, err
 		}
+		stage2 = append(stage2, planned...)
 	}
 
 	if includeDisable {
-		for _, dc := range defaultDisableCandidates(proto.ID) {
+		for _, dc := range defaultDisableCandidates(proto.ID, baseOV) {
 			stage2 = append(stage2, paramProbePlanCase{
 				category:    "thinking_disable",
 				label:       dc.label,
 				valueTag:    dc.tag,
+				dialect:     primaryDialect,
 				prompt:      paramProbeThinkingPrompt,
 				maxTokens:   512,
 				temperature: thinkingTemp,
-				overrides:   adapter.DeepMerge(baseOV, dc.overrides),
+				overrides:   dc.overrides,
 				stream:      mode == "stream",
 			})
 		}
@@ -424,7 +431,7 @@ func ProbeEndpointParams(
 
 	efforts := resolveEffortCandidates(proto.ID, opts.EffortCandidates)
 	for _, eff := range efforts {
-		ov := effortOverrideForProtocol(proto.ID, eff)
+		ov := effortOverrideForProtocol(proto.ID, proto.Thinking, eff)
 		if ov == nil {
 			continue
 		}
@@ -432,6 +439,7 @@ func ProbeEndpointParams(
 			category:    "thinking_effort",
 			label:       "effort:" + eff,
 			valueTag:    eff,
+			dialect:     primaryDialect,
 			prompt:      paramProbeThinkingPrompt,
 			maxTokens:   512,
 			temperature: thinkingTemp,
@@ -472,6 +480,7 @@ func ProbeEndpointParams(
 			category:    "custom",
 			label:       lbl,
 			valueTag:    lbl,
+			dialect:     primaryDialect,
 			prompt:      p,
 			maxTokens:   mt,
 			temperature: cc.Temperature,
@@ -491,69 +500,24 @@ func ProbeEndpointParams(
 		EffortAccepted:       []ParamProbeEffortResult{},
 		EffortRejected:       []ParamProbeRejection{},
 	}
+	dialectAcc := map[int]*ParamProbeDialectResult{}
+	summarizeThinkingCases(stage2, stage2Results, &thinkSummary, dialectAcc)
 
-	for i, r := range stage2Results {
-		if i >= len(stage2) {
-			break
+	// 主块无任何档位被接受 → 逐个试备选方言（先验猜错时的实测兜底）。
+	if len(proto.ThinkingAlternatives) > 0 && len(dialectResultOf(dialectAcc, primaryDialect).AcceptedEfforts) == 0 {
+		var altCases []paramProbePlanCase
+		for i, alt := range proto.ThinkingAlternatives {
+			planned, err := planConfiguredBlock(alt, i, fmt.Sprintf("alt%d:", i), baseOV, thinkingTemp, mode == "stream")
+			if err != nil {
+				return nil, err
+			}
+			altCases = append(altCases, planned...)
 		}
-		pc := stage2[i]
-		hasReasoning := r.ReasoningTokens > 0 || r.ReasoningChars > 0
-		switch pc.category {
-		case "thinking_configured":
-			if pc.valueTag == "disabled" {
-				ok := r.Success
-				thinkSummary.ConfiguredDisabledOK = &ok
-				thinkSummary.ConfiguredDisabledReasonTk = r.ReasoningTokens
-			} else {
-				if thinkSummary.ConfiguredEfforts == nil {
-					thinkSummary.ConfiguredEfforts = map[string]ParamProbeConfiguredEffort{}
-				}
-				thinkSummary.ConfiguredEfforts[pc.valueTag] = ParamProbeConfiguredEffort{
-					MappedValue:     pc.mappedValue,
-					OK:              r.Success,
-					HTTPCode:        r.HTTPCode,
-					ReasoningTokens: r.ReasoningTokens,
-					ReasoningChars:  r.ReasoningChars,
-					Error:           r.ErrorMessage,
-				}
-			}
-		case "thinking_disable":
-			if pc.valueTag == "default_omit" {
-				if r.Success {
-					prod := hasReasoning
-					thinkSummary.DefaultProducesReasoning = &prod
-				}
-				continue
-			}
-			if r.Success {
-				thinkSummary.DisableAccepted = append(thinkSummary.DisableAccepted, pc.valueTag)
-				if !hasReasoning {
-					thinkSummary.DisableEffective = append(thinkSummary.DisableEffective, pc.valueTag)
-				}
-			} else {
-				thinkSummary.DisableRejected = append(thinkSummary.DisableRejected, ParamProbeRejection{
-					Value:    pc.valueTag,
-					HTTPCode: r.HTTPCode,
-					Error:    r.ErrorMessage,
-				})
-			}
-		case "thinking_effort":
-			if r.Success {
-				thinkSummary.EffortAccepted = append(thinkSummary.EffortAccepted, ParamProbeEffortResult{
-					Value:           pc.valueTag,
-					ReasoningTokens: r.ReasoningTokens,
-					ReasoningChars:  r.ReasoningChars,
-					LatencyMs:       r.LatencyMs,
-				})
-			} else {
-				thinkSummary.EffortRejected = append(thinkSummary.EffortRejected, ParamProbeRejection{
-					Value:    pc.valueTag,
-					HTTPCode: r.HTTPCode,
-					Error:    r.ErrorMessage,
-				})
-			}
-		}
+		altResults := runBatch(altCases)
+		allCases = append(allCases, altResults...)
+		summarizeThinkingCases(altCases, altResults, &thinkSummary, dialectAcc)
 	}
+	thinkSummary.Dialects = sortedDialectResults(dialectAcc)
 
 	var totPrompt, totComp, totReason int
 	for _, c := range allCases {
@@ -579,36 +543,233 @@ func ProbeEndpointParams(
 	}, nil
 }
 
+// primaryDialect 主块 thinking 的方言下标；thinking_alternatives 从 0 起编。
+const primaryDialect = -1
+
+// thinkingControlKeys 请求体里控制思考的字段名。真 omit（测模型默认行为）必须
+// 把它们从全局 body_overrides 里剥掉，否则「不发参数」并不成立。
+var thinkingControlKeys = []string{"thinking", "output_config", "reasoning", "reasoning_effort", "enable_thinking"}
+
+// planConfiguredBlock 把一个思考方言块展开成实测用例：disabled 一次 +
+// effort_map 的每个键一次（键排序保证确定性）。tagPrefix 给备选方言的 label
+// 加前缀，避免与主块用例重名。
+func planConfiguredBlock(
+	blk config.ThinkingBlock,
+	dialect int,
+	tagPrefix string,
+	baseOV map[string]any,
+	temp *float64,
+	stream bool,
+) ([]paramProbePlanCase, error) {
+	out := []paramProbePlanCase{{
+		category:    "thinking_configured",
+		label:       tagPrefix + "configured:disabled",
+		valueTag:    "disabled",
+		dialect:     dialect,
+		block:       &blk,
+		prompt:      paramProbeThinkingPrompt,
+		maxTokens:   512,
+		temperature: temp,
+		overrides:   adapter.DeepMerge(baseOV, blk.Disabled.BodyOverrides),
+		stream:      stream,
+	}}
+	if len(blk.Enabled.EffortMap) == 0 {
+		return out, nil
+	}
+	keys := make([]string, 0, len(blk.Enabled.EffortMap))
+	for k := range blk.Enabled.EffortMap {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		mapped := blk.Enabled.EffortMap[k]
+		expanded, ok := adapter.ExpandPlaceholders(blk.Enabled.BodyOverrides, mapped).(map[string]any)
+		if !ok {
+			// 旧实现用 comma-ok 静默丢弃：断言失败时 thinking 块会被无声丢掉，
+			// 用例退化成「只有全局 overrides」，实测结论完全失真却照常上报。
+			return nil, fmt.Errorf("thinking 块 body_overrides 展开后不是 JSON 对象（effort=%q）", k)
+		}
+		out = append(out, paramProbePlanCase{
+			category:    "thinking_configured",
+			label:       tagPrefix + "configured:effort:" + k,
+			valueTag:    k,
+			mappedValue: mapped,
+			dialect:     dialect,
+			block:       &blk,
+			prompt:      paramProbeThinkingPrompt,
+			maxTokens:   512,
+			temperature: temp,
+			overrides:   adapter.DeepMerge(baseOV, expanded),
+			stream:      stream,
+		})
+	}
+	return out, nil
+}
+
+// dialectResultOf 取（或惰性创建）某方言的累计结论。
+func dialectResultOf(acc map[int]*ParamProbeDialectResult, idx int) *ParamProbeDialectResult {
+	if r, ok := acc[idx]; ok {
+		return r
+	}
+	r := &ParamProbeDialectResult{
+		Index:           idx,
+		AcceptedEfforts: []string{},
+		Rejected:        []ParamProbeRejection{},
+	}
+	acc[idx] = r
+	return r
+}
+
+// sortedDialectResults 按方言下标升序输出（主块 -1 排最前），保证结果确定性。
+func sortedDialectResults(acc map[int]*ParamProbeDialectResult) []ParamProbeDialectResult {
+	if len(acc) == 0 {
+		return nil
+	}
+	idxs := make([]int, 0, len(acc))
+	for i := range acc {
+		idxs = append(idxs, i)
+	}
+	sort.Ints(idxs)
+	out := make([]ParamProbeDialectResult, 0, len(idxs))
+	for _, i := range idxs {
+		out = append(out, *acc[i])
+	}
+	return out
+}
+
+// summarizeThinkingCases 把一批思考用例的实测结果归入汇总与逐方言结论。
+// 主块的已配档位额外写进 ConfiguredEfforts（保持既有消费方契约）。
+func summarizeThinkingCases(
+	planned []paramProbePlanCase,
+	results []ParamProbeCaseResult,
+	sum *ParamProbeThinkingSummary,
+	acc map[int]*ParamProbeDialectResult,
+) {
+	for i, r := range results {
+		if i >= len(planned) {
+			break
+		}
+		pc := planned[i]
+		hasReasoning := r.ReasoningTokens > 0 || r.ReasoningChars > 0
+		switch pc.category {
+		case "thinking_configured":
+			d := dialectResultOf(acc, pc.dialect)
+			if d.Block == nil {
+				d.Block = pc.block
+			}
+			if pc.valueTag == "disabled" {
+				ok := r.Success
+				eff := r.Success && !hasReasoning
+				d.DisabledOK = &ok
+				d.DisabledEffective = &eff
+				d.DisabledReason = r.ErrorMessage
+				if pc.dialect == primaryDialect {
+					sum.ConfiguredDisabledOK = &ok
+					sum.ConfiguredDisabledEffective = &eff
+					sum.ConfiguredDisabledReasonTk = r.ReasoningTokens
+				}
+				continue
+			}
+			if r.Success {
+				d.AcceptedEfforts = append(d.AcceptedEfforts, pc.valueTag)
+			} else {
+				d.Rejected = append(d.Rejected, ParamProbeRejection{
+					Value:    pc.valueTag,
+					HTTPCode: r.HTTPCode,
+					Error:    r.ErrorMessage,
+				})
+			}
+			if pc.dialect == primaryDialect {
+				if sum.ConfiguredEfforts == nil {
+					sum.ConfiguredEfforts = map[string]ParamProbeConfiguredEffort{}
+				}
+				sum.ConfiguredEfforts[pc.valueTag] = ParamProbeConfiguredEffort{
+					MappedValue:     pc.mappedValue,
+					OK:              r.Success,
+					HTTPCode:        r.HTTPCode,
+					ReasoningTokens: r.ReasoningTokens,
+					ReasoningChars:  r.ReasoningChars,
+					Error:           r.ErrorMessage,
+				}
+			}
+		case "thinking_disable":
+			if pc.valueTag == "default_omit" {
+				if r.Success {
+					prod := hasReasoning
+					sum.DefaultProducesReasoning = &prod
+					eff := !hasReasoning
+					sum.OmitEffective = &eff
+				}
+				continue
+			}
+			if r.Success {
+				sum.DisableAccepted = append(sum.DisableAccepted, pc.valueTag)
+				if !hasReasoning {
+					sum.DisableEffective = append(sum.DisableEffective, pc.valueTag)
+				}
+			} else {
+				sum.DisableRejected = append(sum.DisableRejected, ParamProbeRejection{
+					Value:    pc.valueTag,
+					HTTPCode: r.HTTPCode,
+					Error:    r.ErrorMessage,
+				})
+			}
+		case "thinking_effort":
+			if r.Success {
+				sum.EffortAccepted = append(sum.EffortAccepted, ParamProbeEffortResult{
+					Value:           pc.valueTag,
+					ReasoningTokens: r.ReasoningTokens,
+					ReasoningChars:  r.ReasoningChars,
+					LatencyMs:       r.LatencyMs,
+				})
+			} else {
+				sum.EffortRejected = append(sum.EffortRejected, ParamProbeRejection{
+					Value:    pc.valueTag,
+					HTTPCode: r.HTTPCode,
+					Error:    r.ErrorMessage,
+				})
+			}
+		}
+	}
+}
+
 type disableCandidate struct {
 	label     string
 	tag       string
-	overrides map[string]any
+	overrides map[string]any // 已是最终请求体注入（调用方不再与 baseOV 合并）
 }
 
-func defaultDisableCandidates(protocolID string) []disableCandidate {
+// defaultDisableCandidates 各协议的关闭思考候选。overrides 为最终注入：
+// default_omit 是**真 omit**（从 baseOV 剥掉全部思考控制字段），其余候选与
+// baseOV 深合并。
+func defaultDisableCandidates(protocolID string, baseOV map[string]any) []disableCandidate {
+	omit := stripKeys(baseOV, thinkingControlKeys...)
 	switch protocolID {
 	case "openai-chat":
 		return []disableCandidate{
-			{label: "disable:default_omit", tag: "default_omit", overrides: nil},
-			{label: "disable:reasoning_effort=none", tag: "reasoning_effort=none", overrides: map[string]any{"reasoning_effort": "none"}},
-			{label: "disable:thinking.type=disabled", tag: "thinking.type=disabled", overrides: map[string]any{"thinking": map[string]any{"type": "disabled"}}},
-			{label: "disable:enable_thinking=false", tag: "enable_thinking=false", overrides: map[string]any{"enable_thinking": false}},
+			{label: "disable:default_omit", tag: "default_omit", overrides: omit},
+			{label: "disable:reasoning_effort=none", tag: "reasoning_effort=none", overrides: adapter.DeepMerge(baseOV, map[string]any{"reasoning_effort": "none"})},
+			{label: "disable:thinking.type=disabled", tag: "thinking.type=disabled", overrides: adapter.DeepMerge(baseOV, map[string]any{"thinking": map[string]any{"type": "disabled"}})},
+			{label: "disable:enable_thinking=false", tag: "enable_thinking=false", overrides: adapter.DeepMerge(baseOV, map[string]any{"enable_thinking": false})},
 		}
 	case "openai-responses":
 		return []disableCandidate{
-			{label: "disable:default_omit", tag: "default_omit", overrides: nil},
-			{label: "disable:reasoning.effort=none", tag: "reasoning.effort=none", overrides: map[string]any{"reasoning": map[string]any{"effort": "none"}}},
+			{label: "disable:default_omit", tag: "default_omit", overrides: omit},
+			{label: "disable:reasoning.effort=none", tag: "reasoning.effort=none", overrides: adapter.DeepMerge(baseOV, map[string]any{"reasoning": map[string]any{"effort": "none"}})},
 		}
 	case "anthropic-messages":
 		return []disableCandidate{
-			{label: "disable:default_omit", tag: "default_omit", overrides: nil},
-			{label: "disable:thinking.type=disabled", tag: "thinking.type=disabled", overrides: map[string]any{"thinking": map[string]any{"type": "disabled"}}},
+			{label: "disable:default_omit", tag: "default_omit", overrides: omit},
+			{label: "disable:thinking.type=disabled", tag: "thinking.type=disabled", overrides: adapter.DeepMerge(baseOV, map[string]any{"thinking": map[string]any{"type": "disabled"}})},
 		}
 	default:
 		return nil
 	}
 }
 
+// resolveEffortCandidates 档位发现候选。显式候选优先；否则只有 openai 两协议
+// 有协议级默认档位 —— 其余协议的档位形态由端点自己配置的 thinking 块（含
+// thinking_alternatives）承载，已由 planConfiguredBlock 覆盖，不再重复探测。
 func resolveEffortCandidates(protocolID string, explicit *[]string) []string {
 	var raw []string
 	if explicit != nil {
@@ -632,20 +793,24 @@ func resolveEffortCandidates(protocolID string, explicit *[]string) []string {
 	return out
 }
 
-func effortOverrideForProtocol(protocolID, effort string) map[string]any {
+// effortOverrideForProtocol 显式档位候选的请求体注入。openai 两协议有协议级
+// 通用形态；其余协议**不含任何厂商专属分支** —— 直接用端点自己配置的 enabled
+// 模板回放，方言知识因此只存在于预设一处。
+func effortOverrideForProtocol(protocolID string, blk config.ThinkingBlock, effort string) map[string]any {
 	switch protocolID {
 	case "openai-chat":
 		return map[string]any{"reasoning_effort": effort}
 	case "openai-responses":
 		return map[string]any{"reasoning": map[string]any{"effort": effort, "summary": "auto"}}
-	case "anthropic-messages":
-		if n, err := strconv.Atoi(effort); err == nil && n > 0 {
-			return map[string]any{"thinking": map[string]any{"type": "enabled", "budget_tokens": n}}
-		}
-		return nil
-	default:
+	}
+	if len(blk.Enabled.BodyOverrides) == 0 {
 		return nil
 	}
+	expanded, ok := adapter.ExpandPlaceholders(blk.Enabled.BodyOverrides, effort).(map[string]any)
+	if !ok || len(expanded) == 0 {
+		return nil
+	}
+	return expanded
 }
 
 func selectProbeProtocol(target TargetConfig, protocolID string) (ProtocolConfig, adapter.Adapter, string, error) {
@@ -734,6 +899,22 @@ func stripDotPath(m map[string]any, dotPath string) map[string]any {
 	return m
 }
 
+// stripKeys 返回剔除了指定顶层键的副本（不改入参）。用于构造「真 omit」请求体：
+// 全局 body_overrides 里若残留思考控制字段，不剥掉就不算 omit。
+func stripKeys(m map[string]any, keys ...string) map[string]any {
+	out := cloneAnyMap(m)
+	if out == nil {
+		out = map[string]any{}
+	}
+	for _, k := range keys {
+		delete(out, k)
+	}
+	return out
+}
+
+// extractAnthropicBudgetTokens 读取 thinking.budget_tokens。覆盖 YAML/JSON/
+// 手工配置可能产生的全部数值形态 —— 漏掉任何一种都会让 max_tokens 抬升安全阀
+// 静默失效，把「配置写错」误报成网关 400。
 func extractAnthropicBudgetTokens(ov map[string]any) int {
 	th, ok := ov["thinking"].(map[string]any)
 	if !ok {
@@ -742,11 +923,27 @@ func extractAnthropicBudgetTokens(ov map[string]any) int {
 	switch v := th["budget_tokens"].(type) {
 	case int:
 		return v
-	case float64:
+	case int32:
 		return int(v)
 	case int64:
 		return int(v)
-	default:
-		return 0
+	case uint:
+		return int(v)
+	case float32:
+		return int(v)
+	case float64:
+		return int(v)
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return int(n)
+		}
+		if f, err := v.Float64(); err == nil {
+			return int(f)
+		}
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			return n
+		}
 	}
+	return 0
 }

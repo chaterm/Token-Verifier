@@ -105,7 +105,14 @@ func ObserveThinkEffort(resp adapter.Response, unit string) (json.RawMessage, er
 			value = 0
 		}
 	}
-	b, err := json.Marshal(map[string]any{"reasoning_value": value, "unit": unit})
+	obs := map[string]any{"reasoning_value": value, "unit": unit}
+	if resp.RedactedThinkingBlocks > 0 {
+		// 思考被网关隐去（anthropic redacted_thinking）。**不改 reasoning_value**：
+		// 载荷是签名/占位而非真实思考文本，计入会让 chars 口径失真、破坏历史基线
+		// 可比性。只打标记，让报告能区分「确实没思考」与「思考了但不可见」。
+		obs["reasoning_redacted"] = resp.RedactedThinkingBlocks
+	}
+	b, err := json.Marshal(obs)
 	if err != nil {
 		return nil, err
 	}

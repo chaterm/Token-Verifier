@@ -113,7 +113,7 @@ target:
       capabilities:
         stream: true
         tools: true
-        thinking: false
+        thinking: true
         temperature: true
         context_window: 200000
       transport:
@@ -121,16 +121,28 @@ target:
         non_stream: 0.0
       thinking:
         disabled:
-          body_overrides: {}
+          body_overrides: {}       # omit：请求体完全不发 thinking 参数
         enabled:
           effort_map:
-            low:    1024
-            medium: 4096
-            high:   16384
+            low:    low
+            medium: medium
+            high:   high
           body_overrides:
-            thinking:
-              type: enabled
-              budget_tokens: "${thinking_effort}"
+            thinking: { type: adaptive }
+            output_config: { effort: "${thinking_effort}" }
+      thinking_alternatives:
+        - disabled:
+            body_overrides:
+              thinking: { type: disabled }
+          enabled:
+            effort_map:
+              low:    1024
+              medium: 4096
+              high:   16384
+            body_overrides:
+              thinking:
+                type: enabled
+                budget_tokens: "${thinking_effort}"
 
   request:
     temperature_field: temperature   # 点路径，见 §4
@@ -237,6 +249,35 @@ thinking:
 
 `effort_map` 缺少题目用到的级别 → 配置校验直接报错（`exit 2`），不跳过。
 缺级别是配置错误，跳过会静默减少样本量。
+
+### 3.5 thinking_alternatives（备选方言）
+
+同一个协议下的思考字段名是移动目标：anthropic-messages 在 Claude 4.7 之前用
+`thinking.budget_tokens`，之后改为 `thinking.type=adaptive` +
+`output_config.effort`，而 5.5 / fable 系干脆常开思考、关不掉。工具不内置任何
+厂商形态，改为让配置同时声明多个互斥形态：
+
+```yaml
+thinking:                    # 主块：正式采集只用它
+  disabled: { body_overrides: {} }
+  enabled:  { effort_map: {...}, body_overrides: {...} }
+thinking_alternatives:       # 备选：只服务参数实测
+  - disabled: { body_overrides: {...} }
+    enabled:  { effort_map: {...}, body_overrides: {...} }
+```
+
+语义与约束：
+
+- **正式采集完全忽略 `thinking_alternatives`** —— 采集只认主块（§3.4 的选择
+  规则不变），因此备选不要求覆盖题目用到的 `thinking_effort` 级别。
+- **参数实测（probe-params）**先只试主块；主块的档位**全部**被网关拒绝时，才
+  逐个回放备选。结果按方言汇总在 `thinking_summary.dialects[]`（`index: -1` =
+  主块，`>=0` = 备选下标），调用方据此把命中的方言提升为主块并清空本段。
+- 每个备选块与主块**同等校验**（保留字段、`${thinking_effort}` 出现位置、
+  `enabled.body_overrides` 与 `temperature_field` 的路径冲突）—— 它们同样会被
+  渲染成真实请求体。
+- 备选是为「先验可能猜错」准备的实测兜底，不是配置模板库：不要把用不到的形态
+  一股脑塞进来，每个备选都会在主块全拒时真实发出请求。
 
 ## 4. 占位符与字段注入
 
@@ -601,6 +642,9 @@ padding:
     同一路径
 17. `${thinking_effort}` 只出现在存在 `effort_map` 的 `enabled` 块中
 
+规则 15-17 对**主块与每个 `thinking_alternatives` 备选块同等生效**（见 §3.5）；
+备选块不适用规则 13（正式采集不用备选）。
+
 **判据**（仅 `compare` / `run`）
 
 18. 每个启用探针的每个档位都有阈值（档位键或探针级兜底，配置或命令行）；
@@ -646,11 +690,20 @@ target:
         disabled:
           body_overrides: {}
         enabled:
-          effort_map: { low: 1024, medium: 4096, high: 16384 }
+          effort_map: { low: low, medium: medium, high: high }
           body_overrides:
-            thinking:
-              type: enabled
-              budget_tokens: "${thinking_effort}"
+            thinking: { type: adaptive }
+            output_config: { effort: "${thinking_effort}" }
+      thinking_alternatives:
+        - disabled:
+            body_overrides:
+              thinking: { type: disabled }
+          enabled:
+            effort_map: { low: 1024, medium: 4096, high: 16384 }
+            body_overrides:
+              thinking:
+                type: enabled
+                budget_tokens: "${thinking_effort}"
   request:
     temperature_field: temperature
     body_overrides: {}
