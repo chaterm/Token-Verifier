@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 
 	"github.com/chaterm/token-verifier/internal/adapter"
 	"github.com/chaterm/token-verifier/internal/collect"
@@ -255,13 +256,19 @@ func Collect(ctx context.Context, cfg *ConfigFile, st *SuiteFile, opts CollectOp
 
 // EndpointProbeItem 单协议单传输模式的探活结果。
 type EndpointProbeItem struct {
-	Protocol         string   `json:"protocol"`
-	TransportMode    string   `json:"transport_mode"`
-	Success          bool     `json:"success"`
-	HTTPCode         int      `json:"http_code"`
-	ErrorKind        string   `json:"error_kind,omitempty"`
-	ErrorMessage     string   `json:"error_message,omitempty"`
-	LatencyMs        int      `json:"latency_ms"`
+	Protocol      string `json:"protocol"`
+	TransportMode string `json:"transport_mode"`
+	Success       bool   `json:"success"`
+	HTTPCode      int    `json:"http_code"`
+	ErrorKind     string `json:"error_kind,omitempty"`
+	ErrorMessage  string `json:"error_message,omitempty"`
+	LatencyMs     int    `json:"latency_ms"`
+	// ThinkingMode 实际发出的思考参数形态：configured_disabled（按端点配置的关闭块）
+	// / omitted（请求体不带任何思考控制字段：端点本来没配，或已配写法被拒后回退）。
+	ThinkingMode string `json:"thinking_mode,omitempty"`
+	// ThinkingRejected 端点拒绝已配关闭写法时的原始报错。仅在回退成功时保留 ——
+	// 那才证明「方言被拒」是唯一障碍；探活通过不代表这套写法可用，需据此订正配置。
+	ThinkingRejected string   `json:"thinking_rejected,omitempty"`
 	TtftMs           *int     `json:"ttft_ms,omitempty"`
 	Tps              *float64 `json:"tps,omitempty"`
 	ContentPreview   string   `json:"content_preview,omitempty"`
@@ -306,7 +313,7 @@ func ProbeEndpoint(ctx context.Context, target TargetConfig, apiKey string, time
 			mode = "stream"
 		}
 		mergedOverrides := adapter.DeepMerge(target.Request.BodyOverrides, proto.Thinking.Disabled.BodyOverrides)
-		res := client.Do(ctx, transport.Task{
+		task := transport.Task{
 			Adapter: ad,
 			BaseURL: target.BaseURL,
 			APIKey:  apiKey,
@@ -322,7 +329,28 @@ func ProbeEndpoint(ctx context.Context, target TargetConfig, apiKey string, time
 			Thinking:      adapter.ThinkingBlock{BodyOverrides: mergedOverrides},
 			TransportMode: mode,
 			RedactSecret:  apiKey,
-		})
+		}
+		res := client.Do(ctx, task)
+		thinkingMode := "omitted"
+		if hasThinkingControls(mergedOverrides) {
+			thinkingMode = "configured_disabled"
+		}
+		thinkingRejected := ""
+		if thinkingMode == "configured_disabled" && dialectRejected(res) {
+			// 端点明确拒绝了这套关闭思考写法（常开思考模型要求 adaptive）：回退为
+			// 真 omit 再试一次 —— 连通性不该被端点自己的方言判死。
+			omit := task
+			omit.Thinking = adapter.ThinkingBlock{
+				BodyOverrides: stripKeys(target.Request.BodyOverrides, thinkingControlKeys...),
+			}
+			omitRes := client.Do(ctx, omit)
+			if omitRes.ErrorKind == "" {
+				// 回退成功才证明「方言被拒」就是原因，此时保留原始报错便于订正配置。
+				thinkingRejected = res.ErrorMsg
+			}
+			res = omitRes
+			thinkingMode = "omitted"
+		}
 		item := EndpointProbeItem{
 			Protocol:         proto.ID,
 			TransportMode:    mode,
@@ -331,6 +359,8 @@ func ProbeEndpoint(ctx context.Context, target TargetConfig, apiKey string, time
 			ErrorKind:        res.ErrorKind,
 			ErrorMessage:     res.ErrorMsg,
 			LatencyMs:        res.LatencyMs,
+			ThinkingMode:     thinkingMode,
+			ThinkingRejected: thinkingRejected,
 			ContentPreview:   truncateRunes(res.Response.Content, 160),
 			ReasoningPreview: truncateRunes(res.Response.ReasoningContent, 160),
 			PromptTokens:     res.Response.Usage.Prompt,
@@ -352,6 +382,27 @@ func ProbeEndpoint(ctx context.Context, target TargetConfig, apiKey string, time
 		return nil, fmt.Errorf("未配置任何 weight > 0 的协议")
 	}
 	return results, nil
+}
+
+// hasThinkingControls 请求体里是否带任何思考控制字段。没带就不存在「方言被拒」
+// 这回事，此时的 400 必须按原样判失败。
+func hasThinkingControls(overrides map[string]any) bool {
+	for _, k := range thinkingControlKeys {
+		if _, ok := overrides[k]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// dialectRejected 端点是否明确拒绝了请求体本身。只有 400 / 422 属于这类语义；
+// 401 / 403 / 404 / 429 与 5xx、超时、连接错误都与思考方言无关，回退只会把一次
+// 真实故障变成两次请求。
+func dialectRejected(res transport.Result) bool {
+	if res.ErrorKind != "http_4xx" {
+		return false
+	}
+	return res.HTTPCode == http.StatusBadRequest || res.HTTPCode == http.StatusUnprocessableEntity
 }
 
 func truncateRunes(s string, max int) string {
